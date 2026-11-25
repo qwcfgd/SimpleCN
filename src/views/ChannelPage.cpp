@@ -184,11 +184,20 @@ void ChannelPage::build() {
     auto*frameHeader=new FrameHeaderView(m_table);m_table->setHeader(frameHeader);m_table->setModel(proxy);frameHeader->setStretchLastSection(true);
     // Keep the saved logical column numbers stable. Only the visual order changes.
     frameHeader->moveSection(frameHeader->visualIndex(FrameTableModel::NameColumn),6);
-    frameHeader->setUnfilterableColumn(FrameTableModel::NameColumn);
     m_table->setSortingEnabled(true);m_table->sortByColumn(0,Qt::AscendingOrder);
     connect(frameHeader,&FrameHeaderView::filterRequested,this,&ChannelPage::configureColumnFilter);
     connect(frameHeader,&QHeaderView::sortIndicatorChanged,this,[this]{saveFrameFilter();});
-    connect(proxy,&FrameFilterProxy::filtersChanged,this,[this,proxy,frameHeader]{QSet<int>active;for(int c=0;c<9;++c)if(proxy->columnActive(c))active.insert(c);frameHeader->setFilteredColumns(active);saveFrameFilter();});
+    connect(proxy, &FrameFilterProxy::filtersChanged, this,
+            [this, proxy, frameHeader] {
+              QSet<int> active_columns;
+              for (int column = 0; column < proxy->columnCount(); ++column) {
+                if (proxy->columnActive(column)) {
+                  active_columns.insert(column);
+                }
+              }
+              frameHeader->setFilteredColumns(active_columns);
+              saveFrameFilter();
+            });
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_table,&QWidget::customContextMenuRequested,this,[this,proxy](const QPoint &point){
         const auto index=m_table->indexAt(point);if(!index.isValid())return;
@@ -681,23 +690,41 @@ void ChannelPage::restoreDownloadFiles(){
     if(!m_hasEntryFiles||m_vm->busy())return;
     QString error;m_vm->updateDownloadFiles(m_entryFiles,error);
 }
-void ChannelPage::saveFrameFilter(){
-    if(m_restoringMonitor||!m_frameProxy)return;
-    auto ui=m_vm->signalTransmission()->working().uiSettings;auto monitor=ui["monitor"].toObject();
-    monitor.remove("filter");monitor.remove("idFilter");monitor["columnFilters"]=m_frameProxy->saveFilters();
-    monitor["sortColumn"]=m_table->header()->sortIndicatorSection();monitor["sortOrder"]=int(m_table->header()->sortIndicatorOrder());
-    ui["monitor"]=monitor;m_vm->signalTransmission()->setUiSettings(ui);
+void ChannelPage::saveFrameFilter() {
+  if (m_restoringMonitor || !m_frameProxy) {
+    return;
+  }
+  auto ui = m_vm->signalTransmission()->working().uiSettings;
+  auto monitor = ui["monitor"].toObject();
+  monitor.remove("filter");
+  monitor.remove("idFilter");
+  monitor["columnFilters"] = m_frameProxy->saveFilters();
+  monitor["sortColumn"] = m_table->header()->sortIndicatorSection();
+  monitor["sortOrder"] = int(m_table->header()->sortIndicatorOrder());
+  ui["monitor"] = monitor;
+  m_vm->signalTransmission()->setUiSettings(ui);
 }
-void ChannelPage::configureColumnFilter(int column,QPoint position){
-    auto*header=static_cast<FrameHeaderView*>(m_table->header());header->setOpenColumn(column);
-    FrameColumnMenu menu(m_frameProxy,column,this);const auto*action=menu.exec(position);
-    if(menu.applied())m_frameProxy->setColumnFilter(column,menu.result());
-    else if(action&&action->property("clearColumnFilter").toBool())m_frameProxy->setColumnFilter(column,{});
-    else if(action&&action->property("frameRuleOperation").isValid()){
-        FrameRuleDialog dialog(column,m_frameProxy->headerData(column,Qt::Horizontal).toString(),m_frameProxy->columnFilter(column),FrameFilterOp(action->property("frameRuleOperation").toInt()),m_vm->settings().bus==communication::Bus::Lin?0x3f:0x1fffffff,this);
-        if(dialog.exec()==QDialog::Accepted)m_frameProxy->setColumnFilter(column,dialog.result());
+void ChannelPage::configureColumnFilter(int column, QPoint position) {
+  auto *header = static_cast<FrameHeaderView *>(m_table->header());
+  header->setOpenColumn(column);
+  FrameColumnMenu menu(m_frameProxy, column, this);
+  const auto *action = menu.exec(position);
+  if (menu.applied()) {
+    m_frameProxy->setColumnFilter(column, menu.result());
+  } else if (action && action->property("clearColumnFilter").toBool()) {
+    m_frameProxy->setColumnFilter(column, {});
+  } else if (action && action->property("frameRuleOperation").isValid()) {
+    FrameRuleDialog dialog(
+        column, m_frameProxy->headerData(column, Qt::Horizontal).toString(),
+        m_frameProxy->columnFilter(column),
+        FrameFilterOp(action->property("frameRuleOperation").toInt()),
+        m_vm->settings().bus == communication::Bus::Lin ? 0x3f : 0x1fffffff,
+        this);
+    if (dialog.exec() == QDialog::Accepted) {
+      m_frameProxy->setColumnFilter(column, dialog.result());
     }
-    header->setOpenColumn(-1);
+  }
+  header->setOpenColumn(-1);
 }
 void ChannelPage::followLatestFrame(){
     if(!m_frameProxy||!m_vm->frames()->rowCount())return;
