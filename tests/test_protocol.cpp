@@ -45,23 +45,20 @@ class ProtocolTest : public QObject {
         i.segments.append({address,b});i.size=count;return i;
     }
 private slots:
-    void linAutomaticDownloadSlot_data(){
+    void linPhysicalDownloadSlot_data(){
         QTest::addColumn<int>("bitrate");
-        QTest::addColumn<int>("configuredMs");
         QTest::addColumn<int>("expectedMs");
-        QTest::newRow("19200-auto") << 19200 << 0 << 10;
-        QTest::newRow("19200-explicit") << 19200 << 25 << 0;
-        QTest::newRow("9600-auto") << 9600 << 0 << 0;
-        QTest::newRow("10400-auto") << 10400 << 0 << 0;
-        QTest::newRow("20000-auto") << 20000 << 0 << 0;
+        QTest::newRow("19200") << 19200 << 10;
+        QTest::newRow("9600") << 9600 << 0;
+        QTest::newRow("10400") << 10400 << 0;
+        QTest::newRow("20000") << 20000 << 0;
     }
-    void linAutomaticDownloadSlot(){
+    void linPhysicalDownloadSlot(){
         QFETCH(int, bitrate);
-        QFETCH(int, configuredMs);
         QFETCH(int, expectedMs);
-        QCOMPARE(LinTransport::automaticDownloadRequestSlotMs(bitrate, configuredMs), expectedMs);
+        QCOMPARE(LinTransport::physicalDownloadSlotMs(bitrate), expectedMs);
     }
-    void linDownloadSeparatesRequestAndResponseCadence(){
+    void linDownloadSharesRequestAndResponseCadence(){
         QElapsedTimer clock;clock.start();
         QList<qint64> requests,replies;QList<QByteArray> payloads;
         LinTransport *link=nullptr;
@@ -76,7 +73,7 @@ private slots:
         });
         link=&transport;
         transport.requireTransmitConfirmation(true);
-        transport.setDownloadRequestSlot(LinTransport::automaticDownloadRequestSlotMs(19200, 0));
+        transport.setDownloadSlot(LinTransport::physicalDownloadSlotMs(19200));
         QSignalSpy sent(&transport,&DiagnosticTransport::sent);
         QSignalSpy errorSpy(&transport,&DiagnosticTransport::failed);
         QString error;const QByteArray pdu(24,'d');
@@ -90,9 +87,9 @@ private slots:
             QVERIFY(elapsed>=(i==2?23000:10000));
             requestGaps.append(elapsed);
         }
-        QVERIFY(replies.first()-requests.last()>=20000);
+        QVERIFY(replies.first()-requests.last()>=10000);
         for(int i=1;i<replies.size();++i){
-            const auto elapsed=replies[i]-replies[i-1];QVERIFY(elapsed>=20000);replyGaps.append(elapsed);
+            const auto elapsed=replies[i]-replies[i-1];QVERIFY(elapsed>=10000);replyGaps.append(elapsed);
         }
         qInfo()<<"19200 mock request gaps us"<<requestGaps<<"response-header gaps us"<<replyGaps;
         transport.cancel();const auto count=replies.size();QTest::qWait(40);QCOMPARE(replies.size(),count);

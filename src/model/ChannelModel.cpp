@@ -38,6 +38,7 @@ ChannelModel::ChannelModel(ChannelSettings settings,QObject *parent,ChannelWorke
     connect(m_worker,&ChannelWorker::observedFrames,this,&ChannelModel::observedFrames);
     connect(m_worker,&ChannelWorker::logMessage,this,&ChannelModel::logMessage);
     connect(m_worker,&ChannelWorker::taskChanged,this,&ChannelModel::taskChanged);
+    connect(m_worker,&ChannelWorker::downloadPreflightFailed,this,&ChannelModel::downloadPreflightFailed);
     connect(m_worker,&ChannelWorker::scanChanged,this,&ChannelModel::scanChanged);
     connect(m_worker,&ChannelWorker::commandFinished,this,&ChannelModel::commandFinished);
     m_thread.start();

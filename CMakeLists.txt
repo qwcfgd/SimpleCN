@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Qt-SimpleCN VERSION 1.67 LANGUAGES CXX)
+project(Qt-SimpleCN VERSION 1.68 LANGUAGES CXX)
 if(MINGW)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-finput-charset=UTF-8>" "$<$<COMPILE_LANGUAGE:CXX>:-fexec-charset=UTF-8>")
 endif()
@@ -55,7 +55,21 @@ add_library(bootloader_protocol STATIC
     src/protocol/FlashJob.h src/protocol/FlashJob.cpp
     src/protocol/T008Target.h src/protocol/T008Target.cpp
     src/protocol/SimulatedLinEcu.h src/protocol/SimulatedLinEcu.cpp)
-target_include_directories(bootloader_protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+# The shipped product file also defines the identity accepted by the ROM parser.
+set(DOWNLOAD_PRODUCT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/resources/product-compatibility.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DOWNLOAD_PRODUCT_FILE}")
+file(READ "${DOWNLOAD_PRODUCT_FILE}" download_product_json)
+string(REGEX MATCH "\"projectKeyword\"[ \t\r\n]*:[ \t\r\n]*\"([A-Z0-9]+)\"" project_field "${download_product_json}")
+set(DOWNLOAD_PRODUCT_PROJECT "${CMAKE_MATCH_1}")
+string(REGEX MATCH "\"hardwareCode\"[ \t\r\n]*:[ \t\r\n]*\"([A-Z0-9])\"" hardware_field "${download_product_json}")
+set(DOWNLOAD_PRODUCT_HARDWARE "${CMAKE_MATCH_1}")
+string(LENGTH "${DOWNLOAD_PRODUCT_PROJECT}" download_project_length)
+if(NOT download_project_length EQUAL 8 OR NOT hardware_field)
+    message(FATAL_ERROR "Invalid projectKeyword or hardwareCode in ${DOWNLOAD_PRODUCT_FILE}")
+endif()
+configure_file(cmake/DownloadProductConfig.h.in generated/DownloadProductConfig.h @ONLY)
+target_include_directories(bootloader_protocol PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(bootloader_protocol PUBLIC Qt${QT_VERSION_MAJOR}::Core)
 add_library(bootloader_ui STATIC
     src/localization/Language.h src/localization/Language.cpp resources/language.qrc
@@ -76,6 +90,7 @@ add_library(bootloader_ui STATIC
     src/infrastructure/SettingsStore.h src/infrastructure/SettingsStore.cpp
     src/infrastructure/SafeTraceRecorder.h src/infrastructure/SafeTraceRecorder.cpp
     src/infrastructure/ChannelWorker.h src/infrastructure/ChannelWorker.cpp
+    src/infrastructure/DownloadProduct.h src/infrastructure/DownloadProduct.cpp
     src/infrastructure/SignalTransmitter.h src/infrastructure/SignalTransmitter.cpp
     src/model/ChannelModel.h src/model/ChannelModel.cpp
     src/model/FrameTableModel.h src/model/FrameTableModel.cpp
@@ -146,6 +161,12 @@ if(WIN32)
 endif()
 target_link_libraries(QtBootloader PRIVATE bootloader_ui)
 host_deploy(QtBootloader)
+add_custom_target(deploy_download_product
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${HOST_RUNTIME_OUTPUT_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DOWNLOAD_PRODUCT_FILE}"
+        "${HOST_RUNTIME_OUTPUT_DIR}/product-compatibility.json"
+    VERBATIM)
+add_dependencies(QtBootloader deploy_download_product)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()

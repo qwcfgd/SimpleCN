@@ -6,7 +6,7 @@
 
 简体中文 · [English](README.en.md) · [GitHub：SimpleCN](https://github.com/qwcfgd/SimpleCN)
 
-![Version](https://img.shields.io/badge/version-1.67-2563eb)
+![Version](https://img.shields.io/badge/version-1.68-2563eb)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-475569)
 ![Qt](https://img.shields.io/badge/Qt-5_%7C_6-41cd52)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-blue)](LICENSE)
@@ -17,11 +17,16 @@
 
 </div>
 
-实物 LIN 下载在 19,200 bit/s 且诊断调度间隔设为自动时，以 10 ms 为请求帧头（0x3C）的目标间隔，以 20 ms 轮询响应帧头（0x3D）。发送确认和主机调度可能延长实际间隔。
+实物 LIN 下载在 19,200 bit/s 时固定使用共享的 10 ms 调度时隙，涵盖请求帧头（0x3C）和响应轮询帧头（0x3D）。每个时隙只提交一帧，发送确认、协议等待和主机调度可能延长实际帧头间隔。手动诊断和其他波特率仍使用其诊断调度设置。
+
+## V1.68
+
+- 使用 CRC32 包校验。支持 T010 双 App／单 Boot 和 T008、T009 双 Boot／单 App。Boot 和 App 均使用各自成员前置描述页中标签声明的实际长度拆分 A/B。两个成员长度可以不同。格式无法识别时，按用户选择的类型和目标参数以单包处理。
 
 ## V1.67
 
-- CAN／LIN 自动下载设置为每个步骤新增「错误帧」选项。默认勾选，旧配置缺省也按勾选处理。步骤未使能时此选项不可操作。
+- 19,200 bit/s 实物 LIN 下载的请求和响应轮询统一使用同一个 10 ms 时隙。
+- CAN／LIN 自动下载设置为每个步骤新增「错误帧」选项。10 02（编程会话）和 11 01（ECU 复位）默认不勾选，其余步骤默认勾选。缺少设置时使用相同默认值，已保存的显式设置继续生效。步骤未使能时此选项不可操作。
 - 勾选时，当前步骤遇到所选通道的逐帧错误会停止并写入步骤日志。取消勾选后，坏帧照常记录，主机按原节拍继续等待有效响应。负响应和超时仍按各自的设置处理。驱动错误、设备断开和独立通道故障仍会停止下载。
 
 ## V1.66

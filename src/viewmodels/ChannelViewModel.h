@@ -75,6 +75,7 @@ signals:
     void hardwareListChanged();
     void settingsChanged();
     void logAdded(QString);
+    void downloadPreflightFailed(QString);
     void logsCleared();
     void diagnosticDatabaseChanged();
     void diagnosticFinished(bool,QByteArray,QString);

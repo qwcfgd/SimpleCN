@@ -24,8 +24,8 @@ public:
     int maximumPdu() const override{return 4095;}
     void requireTransmitConfirmation(bool enabled,int timeoutMs=1000){m_requireConfirm=enabled;m_as.setInterval(qMax(1,timeoutMs));}
     static constexpr int diagnosticFrameBits=124;
-    static int automaticDownloadRequestSlotMs(int bitrate, int configuredSlotMs);
-    void setDownloadRequestSlot(int intervalMs);
+    static int physicalDownloadSlotMs(int bitrate);
+    void setDownloadSlot(int intervalMs);
     bool awaitingDownloadTransmit() const{return m_downloadSlotMs>0&&m_awaitTx;}
     void confirmTransmitted(const QByteArray &,bool success=true);
     void receiveFrame(quint8 id,const QByteArray &,bool noResponse=false,bool bad=false);
@@ -38,7 +38,7 @@ private:
     quint8 m_nad;Write m_write;QTimer m_slot,m_cr,m_as;QQueue<QByteArray> m_tx;LinCodec m_decoder;
     QByteArray m_lastTx;
     QElapsedTimer m_lastSlot;
-    int m_downloadSlotMs=0,m_responseSlotMs=0;
+    int m_downloadSlotMs=0;
     bool m_active=false,m_confirm=false,m_requireConfirm=false,m_awaitTx=false;
 };
 }

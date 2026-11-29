@@ -6,7 +6,7 @@
 
 [简体中文](README.md) · English · [GitHub: SimpleCN](https://github.com/qwcfgd/SimpleCN)
 
-![Version](https://img.shields.io/badge/version-1.67-2563eb)
+![Version](https://img.shields.io/badge/version-1.68-2563eb)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-475569)
 ![Qt](https://img.shields.io/badge/Qt-5_%7C_6-41cd52)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-blue)](LICENSE)
@@ -17,11 +17,16 @@ Developed with assistance from OpenAI Codex.
 
 </div>
 
-For physical LIN downloads at 19,200 bit/s with automatic diagnostic scheduling, the target interval is 10 ms for request headers (0x3C) and 20 ms for response headers (0x3D). Transmit confirmation and host scheduling can extend the observed interval.
+Physical LIN downloads at 19,200 bit/s use a fixed 10 ms slot shared by request headers (0x3C) and response polling headers (0x3D). Each slot submits one frame. Transmit confirmation, protocol waits, and host scheduling can extend the observed interval. Manual diagnostics and other baud rates still use their diagnostic scheduling settings.
+
+## V1.68
+
+- Uses CRC32 package verification. Supports T010 dual App and single Boot, plus T008/T009 dual Boot and single App. Boot and App pairs use the actual lengths declared in each member’s leading descriptor page. The two member lengths may differ. An unrecognized layout is handled as one member using the selected file role and destination.
 
 ## V1.67
 
-- Each CAN and LIN download step now has an Error frame checkbox. It defaults to checked, including when an older configuration omits the setting. The checkbox is disabled when the step is disabled.
+- Physical LIN downloads at 19,200 bit/s share a single 10 ms slot for requests and response polling.
+- Each CAN and LIN download step now has an Error frame checkbox. It defaults to cleared for 10 02 (programming session) and 11 01 (ECU reset), and to checked for all other steps. Missing settings use these defaults, while explicitly saved values still apply. The checkbox is disabled when the step is disabled.
 - When checked, a frame error on the selected channel stops the download and identifies the active step in the log. When cleared, the monitor still records bad frames and the host continues waiting for a valid response on the existing schedule. Negative responses and timeouts follow their own settings. Driver failures, disconnections, and independent channel faults still stop downloads.
 
 ## V1.66

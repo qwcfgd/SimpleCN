@@ -49,6 +49,7 @@ signals:
     void peakReads(host::PeakReadBatch);
     void logMessage(QString);
     void taskChanged(host::TaskState,int,QString);
+    void downloadPreflightFailed(QString);
     void scanChanged(bool,QString);
     void commandFinished();
     void diagnosticFinished(bool,QByteArray,QString);

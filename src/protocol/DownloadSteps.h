@@ -23,6 +23,9 @@ inline const QVector<DownloadStep> &downloadSteps(){
         {"post1001","10 81 · 恢复默认会话",false},{"identity","22 · 最终身份读取",false}};
     return steps;
 }
+inline bool defaultErrorFrameCheck(const QString &id){
+    return id!="boot1002" && id!="reset";
+}
 inline bool suppressesPositiveResponse(const QString &id){
     return id=="pre1003control"||id=="pre8502"||id=="pre2803"||
         id=="post2800"||id=="post8501"||id=="post1001";

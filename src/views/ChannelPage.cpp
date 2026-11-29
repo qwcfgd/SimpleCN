@@ -98,6 +98,12 @@ ChannelPage::ChannelPage(ChannelViewModel *vm,QWidget *parent):QWidget(parent),m
     setObjectName(vm->settings().bus==communication::Bus::Lin?"linPage":"canPage");
     build();loadSettings();render();
     connect(vm,&ChannelViewModel::changed,this,&ChannelPage::render);
+    connect(vm,&ChannelViewModel::downloadPreflightFailed,this,[this](const QString &detail){
+        QMessageBox dialog(QMessageBox::Warning,Language::text(QStringLiteral("下载前核对失败")),
+                           detail,QMessageBox::Ok,this);
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.exec();
+    });
     connect(vm,&ChannelViewModel::settingsChanged,this,[this](){if(!m_applying)loadSettings();});
     connect(vm,&ChannelViewModel::logAdded,m_log,[this](const QString &line){m_log->appendPlainText(Language::text(line));});
     connect(&Language::instance(),&Language::changed,this,[this]{const int scroll=m_log->verticalScrollBar()->value();const bool follow=scroll==m_log->verticalScrollBar()->maximum();QStringList lines;for(const auto &line:m_vm->logs())lines.append(Language::text(line));m_log->setPlainText(lines.join('\n'));m_log->verticalScrollBar()->setValue(follow?m_log->verticalScrollBar()->maximum():scroll);});
@@ -532,7 +538,7 @@ void ChannelPage::editDownload() {
     auto calibAddress=hexField("calibAddress",8,original.calibAddress.toUInt(nullptr,16)),calibLength=hexField("calibLength",8,original.calibLength.toUInt(nullptr,16));
     pair(left,"Calib 地址 / hex",calibAddress,defaults.calibAddress);pair(left,"Calib 长度 / hex",calibLength,defaults.calibLength);
     calibAddress->setToolTip("仅下载显式选择的Calib文件。BIN使用此地址，HEX保留文件绝对地址；目标ECU决定合法范围。");
-    calibLength->setToolTip("31 使用填写的擦除长度，34 使用文件实际长度。Calib 文件须含有效的 64 字节标记和双 CRC64。");
+    calibLength->setToolTip("31 使用填写的擦除长度，34 使用文件实际长度。已识别的 Calib 包会校验 CRC32。");
     for(auto field:{bootLength,appLength})field->setToolTip("31 使用填写的擦除长度，34 使用所选镜像的实际传输长度。HEX 保留源地址，起点与配置不一致时停止下载。");
     auto fingerprint=edit("fingerprintHex",38);fingerprint->setText(original.fingerprintHex);
     QString fpError;const auto defaultFingerprint=boot::t008::fingerprint(QDate::currentDate(),QByteArray("TEST-PLACEHOLDER"),fpError);

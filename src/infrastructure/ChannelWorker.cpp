@@ -1,6 +1,6 @@
-#include "protocol/PagePackage.h"
 #include "domain/TraceClock.h"
 #include "ChannelWorker.h"
+#include "DownloadProduct.h"
 #include <atomic>
 #include "model/FramePresentation.h"
 #include <QScopedValueRollback>
@@ -439,38 +439,55 @@ void ChannelWorker::beginDownload(){
     boot::FirmwareImage application,driver,bootBundle,calibration;QString error;
     boot::FlashProfile profile;
     if(!boot::FlashProfile::fromJson(m_settings.downloadProfile,profile,error)){failPreview(error);return;}
-    if(!m_settings.downloadFiles.isEmpty()){
-        QJsonArray files;if(!effectiveDownloadFiles(m_settings.downloadFiles,files)){failPreview("Invalid download file list");return;}
-        for(const auto &value:files){
-            const auto row=value.toObject();const auto role=row.value("role").toString(),path=row.value("path").toString();
-            auto *image=role=="driver"?&driver:role=="boot"?&bootBundle:role=="calib"?&calibration:&application;
-            const quint32 base=role=="driver"?m_settings.flashAddress.toUInt(nullptr,16):role=="boot"?m_settings.bootAddress.toUInt(nullptr,16):m_settings.applicationAddress.toUInt(nullptr,16);
-            const bool isBoot=role=="boot";
-            const auto b=(isBoot?m_settings.bootBAddress:m_settings.applicationBAddress);
-            const auto length=(isBoot?m_settings.bootEraseLength:m_settings.applicationLength).toUInt(nullptr,16);
-            const bool loaded=role=="calib"?boot::FirmwareImage::loadCalibration(path,m_settings.calibAddress.toUInt(nullptr,16),m_settings.calibLength.toUInt(nullptr,16),*image,error):role=="driver"?boot::FirmwareImage::loadTarget(path,base,0,false,0,*image,error):boot::FirmwareImage::loadTarget(path,base,b.toUInt(nullptr,16),!b.isEmpty(),length,*image,error);
-            if(!loaded){failPreview(error);return;}
+    const auto rejectPreflight=[this](const QString &detail){
+        failPreview(detail);
+        emit downloadPreflightFailed(detail);
+    };
+    DownloadProduct product;
+    if(!DownloadProduct::load(product,error)){rejectPreflight(error);return;}
+
+    QJsonArray files;
+    if(m_settings.downloadFiles.isEmpty()){
+        files.append(QJsonObject{{"role","driver"},{"path",m_settings.flashPath}});
+        files.append(QJsonObject{{"role","app"},{"path",m_settings.applicationPath}});
+    }else if(!effectiveDownloadFiles(m_settings.downloadFiles,files,&error)){
+        rejectPreflight(error);
+        return;
+    }
+    // effectiveDownloadFiles orders FlashDriver before the other members.
+    QByteArray driverStage;
+    for(const auto &value:files){
+        const auto row=value.toObject();
+        const auto role=row.value("role").toString();
+        const auto path=row.value("path").toString();
+        const quint32 kind=role=="driver"?ROM_MARKER_DRIVER:role=="boot"?ROM_MARKER_BOOT:
+            role=="calib"?ROM_MARKER_CAL:ROM_MARKER_APP;
+        auto &image=kind==ROM_MARKER_DRIVER?driver:kind==ROM_MARKER_BOOT?bootBundle:
+            kind==ROM_MARKER_CAL?calibration:application;
+        const auto baseText=kind==ROM_MARKER_DRIVER?m_settings.flashAddress:kind==ROM_MARKER_BOOT?m_settings.bootAddress:
+            kind==ROM_MARKER_CAL?m_settings.calibAddress:m_settings.applicationAddress;
+        const auto bText=kind==ROM_MARKER_BOOT?m_settings.bootBAddress:
+            kind==ROM_MARKER_APP?m_settings.applicationBAddress:QString();
+        const auto lengthText=kind==ROM_MARKER_BOOT?m_settings.bootEraseLength:kind==ROM_MARKER_CAL?m_settings.calibLength:
+            kind==ROM_MARKER_APP?m_settings.applicationLength:QString();
+        const auto base=baseText.toUInt(nullptr,16);
+        if(!boot::FirmwareImage::load(path,base,image,error)){
+            rejectPreflight(downloadCheckDetail(path,downloadRoleName(kind),QStringLiteral("未识别"),
+                QStringLiteral("文件"),error,QStringLiteral("可读取的 BIN 或 Intel HEX")));
+            return;
         }
-    }else if(!boot::FirmwareImage::loadTarget(m_settings.applicationPath,m_settings.applicationAddress.toUInt(nullptr,16),m_settings.applicationBAddress.toUInt(nullptr,16),!m_settings.applicationBAddress.isEmpty(),m_settings.applicationLength.toUInt(nullptr,16),application,error)||
-       !boot::FirmwareImage::loadTarget(m_settings.flashPath,m_settings.flashAddress.toUInt(nullptr,16),0,false,0,driver,error)){failPreview(error);return;}
+        if(!product.check(image,path,kind,driverStage,error)){rejectPreflight(error);return;}
+        QVector<boot::Segment> primary,alternate;
+        if(!boot::FirmwareImage::planSlots(image,base,bText.toUInt(nullptr,16),!bText.isEmpty(),
+                                         lengthText.toUInt(nullptr,16),primary,alternate,error)){
+            rejectPreflight(downloadCheckDetail(path,downloadRoleName(kind),
+                QStringLiteral("按配置映射"),QStringLiteral("下载地址"),error,
+                QStringLiteral("完整成员与用户配置的目标地址一致")));
+            return;
+        }
+    }
     if((profile.isT008()||profile.isS32kV2()||boot::t008::looksLikeImage(application)||boot::t008::looksLikeDriver(driver))&&
        ((profile.enabled("driver36")&&!profile.enabled("driver34"))||(profile.enabled("app36")&&!profile.enabled("app34")))){failPreview("TransferData requires RequestDownload");return;}
-    const bool pagePackage=boot::page::resembles(driver)||boot::page::resembles(application)||
-        boot::page::resembles(bootBundle)||boot::page::resembles(calibration);
-    if(!pagePackage&&(!profile.isT010V2())&&(profile.isS32kV2()||boot::FirmwareImage::hasCurrentMarker(driver)||boot::FirmwareImage::hasCurrentMarker(application)||boot::FirmwareImage::hasCurrentMarker(bootBundle)||boot::FirmwareImage::hasCurrentMarker(calibration))){
-        QVector<QPair<boot::Segment,quint32>> selected;
-        for(const auto &part:driver.segments)selected.append({part,ROM_MARKER_DRIVER});
-        for(const auto &part:calibration.segments)selected.append({part,ROM_MARKER_CAL});
-        auto collect=[&](const boot::FirmwareImage &image,quint32 kind,const QString &base,const QString &b,const QString &capacity){
-            if(image.segments.isEmpty())return true;
-            QVector<boot::Segment> primary,alternate;
-            if(!boot::FirmwareImage::planSlots(image,base.toUInt(nullptr,16),b.toUInt(nullptr,16),!b.isEmpty(),capacity.toUInt(nullptr,16),primary,alternate,error))return false;
-            for(const auto &part:primary)selected.append({part,kind});for(const auto &part:alternate)selected.append({part,kind});return true;
-        };
-        if(!collect(bootBundle,ROM_MARKER_BOOT,m_settings.bootAddress,m_settings.bootBAddress,m_settings.bootEraseLength)||
-           !collect(application,ROM_MARKER_APP,m_settings.applicationAddress,m_settings.applicationBAddress,m_settings.applicationLength)||
-           !boot::FirmwareImage::validateMarkerSet(selected,error,application.binary)){failPreview(error);return;}
-    }
     // The front-panel transport, bitrate, repeat and reconnect settings are
     // authoritative. Image/range and actual transport checks remain below.
     if(!m_settings.simulation&&!profile.keyLibrary.trimmed().isEmpty()){
@@ -543,10 +560,10 @@ bool ChannelWorker::createProtocol(const boot::FlashProfile &profile,QString &er
         const auto nad=quint8(m_settings.nad.toUInt(nullptr,16));
         if(m_settings.simulation)m_ecu.reset(new boot::SimulatedLinEcu(nad,profile));
         const int slotMs=m_settings.linSlotMs>0?m_settings.linSlotMs:(m_settings.simulation?1:qMax(20,(150000+m_settings.bitrate-1)/m_settings.bitrate));
-        const int requestSlotMs = (!manual && !m_settings.simulation)
-            ? boot::LinTransport::automaticDownloadRequestSlotMs(m_settings.bitrate, m_settings.linSlotMs)
+        const int downloadSlotMs = (!manual && !m_settings.simulation)
+            ? boot::LinTransport::physicalDownloadSlotMs(m_settings.bitrate)
             : 0;
-        m_transport.reset(new boot::LinTransport(nad,slotMs,m_settings.linCrMs,[this,requestSlotMs](quint8 id,const QByteArray &data,QString &error){
+        m_transport.reset(new boot::LinTransport(nad,slotMs,m_settings.linCrMs,[this,downloadSlotMs](quint8 id,const QByteArray &data,QString &error){
             if(m_ecu){
                 if(!m_ecu->write(id,data,error))return false;
                 if(id==0x3d){const auto frame=m_ecu->takeResponseFrame();if(!frame.isEmpty())m_transport->receiveFrame(id,frame);}
@@ -561,13 +578,14 @@ bool ChannelWorker::createProtocol(const boot::FlashProfile &profile,QString &er
                 m_firstLinWrite=data;
                 m_firstLinStep=m_uds->activeDownloadStep();
             }
-            if(requestSlotMs > 0 && id == 0x3c && !m_receivePump->isActive()){
+            // Read TX confirmation and RX results before the next shared bus slot when possible.
+            if(downloadSlotMs > 0 && !m_receivePump->isActive()){
                 const int bitrate=m_settings.bitrate;
                 m_receivePump->start((boot::LinTransport::diagnosticFrameBits*1000+bitrate-1)/bitrate);
             }
             return true;
         }));
-        if(requestSlotMs > 0) m_transport->setDownloadRequestSlot(requestSlotMs);
+        if(downloadSlotMs > 0) m_transport->setDownloadSlot(downloadSlotMs);
         m_transport->requireTransmitConfirmation(!m_settings.simulation,m_settings.linAsMs);
         connect(m_transport.get(),&boot::DiagnosticTransport::cancelled,this,[this]{noteLinCancel("transportCancelled");if(m_ecu)m_ecu->clearWire();});
         connect(m_transport.get(),&boot::LinTransport::trace,this,[this](bool tx,quint8 id,const QByteArray &bytes){

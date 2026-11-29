@@ -59,12 +59,17 @@ def main():
     for path in required:
         if not path.is_file():
             parser.error(f"Missing required file: {path}")
+    product = build/"product-compatibility.json"
+    official_product = ROOT/"resources"/product.name
+    if not product.is_file() or product.read_bytes() != official_product.read_bytes():
+        parser.error("The deployed product-compatibility.json must match the project's product configuration.")
     try:
         driver_manifest = validate_driver_runtime(build)
     except (ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     output.mkdir(parents=True)
     shutil.copy2(required[0], output)
+    shutil.copy2(product, output)
     for name in ("LICENSE", "LICENSE.GPL"):
         shutil.copy2(ROOT/name, output/name)
     for path in build.glob("*.dll"):

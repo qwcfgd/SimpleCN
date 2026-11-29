@@ -1,6 +1,5 @@
 #include "PagePackage.h"
 #include "FlashJob.h"
-#include "S32kLayout.h"
 #include <QDateTime>
 #include <QJsonValue>
 namespace boot {
@@ -109,41 +108,23 @@ bool FlashJob::start(const FirmwareImage &app,const FirmwareImage &driverFile,co
     if(m_running||m_session.busy()||!FlashProfile::fromJson(m_profile.toJson(),valid,error)||!m_key||(app.segments.isEmpty()&&bootBundle.segments.isEmpty()&&calibration.segments.isEmpty())){if(error.isEmpty())error="Job busy or missing image/key provider";return false;}
     FirmwareImage driver=driverFile;
     if(!continuousFile(driverFile.segments,driver.segments,error))return false;
-    QString driverError;
-    const bool currentT008=t008::validateCurrentDriver(driver,false,driverError);
-    bool t010Image=false;for(const auto &part:app.segments)t010Image|=part.data.startsWith("T010APP1");
-    if(t010Image&&m_profile.target!="generic"&&!m_profile.isT010V2()){error="T010APP1 conflicts with the selected target";return false;}
-    const bool inferredT010=t010Image&&m_profile.target=="generic";
-    const bool t010Layout=m_profile.isT010V2()||inferredT010;
-    // Driver validation determines image layout only. It never changes selected
-    // services, routine IDs, checkboxes or the original download sequence.
-    const bool pagePackage=page::resembles(driver)||page::resembles(app)||page::resembles(bootBundle)||page::resembles(calibration);
-    const bool modern=pagePackage||m_profile.isS32kV2()||currentT008||t010Layout||FirmwareImage::hasCurrentMarker(app)||FirmwareImage::hasCurrentMarker(driver)||FirmwareImage::hasCurrentMarker(bootBundle)||FirmwareImage::hasCurrentMarker(calibration);
-    if(pagePackage){
-        if(m_profile.target!="generic"&&!m_profile.isT010V2()){error="T010 page package conflicts with the selected target";return false;}
-        if(!bootBundle.segments.isEmpty()){error="T010 fixed Boot is programmed by the factory tool";return false;}
-        if(driver.segments.isEmpty()){error="Missing RAM Driver";return false;}
-        QByteArray stage;
-        const auto check=[&](const FirmwareImage &file,quint32 expected){
-            if(file.segments.isEmpty())return true;
-            QVector<Segment> members;quint32 role=0;
-            if(!page::inspect(file,role,members,error))return false;
-            if(role!=expected){error="Selected file has a different package role";return false;}
-            const auto version=members.first().data.mid((role==ROM_MARKER_DRIVER?0:3072)+16,4);
-            if(!stage.isEmpty()&&stage!=version){error="Selected package stages differ";return false;}
-            stage=version;return true;
-        };
-        if(!check(driver,ROM_MARKER_DRIVER)||!check(app,ROM_MARKER_APP)||!check(calibration,ROM_MARKER_CAL))return false;
-    }else if(modern){
-        // The driver declares its ABI. The erase settings provide no ABI information.
-        if(t010Layout){
-            if(!t008::validateCurrentDriver(driver,true,error,9)&&
-               !t008::validateCurrentDriver(driver,true,error,11))return false;
-        }else if(!t008::validateCurrentDriver(driver,false,error))return false;
-        // Routine IDs come from the existing download settings. Recognizing a
-        // driver selects its memory layout, never a different set of services.
+    bool recognizedPackage=false;
+    const auto checkPackage=[&](const FirmwareImage &file,quint32 expected){
+        if(file.segments.isEmpty())return true;
+        quint32 kind=0;
+        QVector<Segment> members;
+        if(!page::inspect(file,kind,members,error))return false;
+        if(!kind)return true; // The selected role applies to an unrecognized single file.
+        if(kind!=expected){error="Selected file has a different package role";return false;}
+        recognizedPackage=true;
+        return true;
+    };
+    if(!checkPackage(driver,ROM_MARKER_DRIVER)||!checkPackage(bootBundle,ROM_MARKER_BOOT)||
+       !checkPackage(app,ROM_MARKER_APP)||!checkPackage(calibration,ROM_MARKER_CAL))return false;
+    if((recognizedPackage||m_profile.isS32kV2()) && driver.segments.isEmpty()){
+        error="Missing RAM Driver";
+        return false;
     }
-    if(!calibration.segments.isEmpty()&&!FirmwareImage::validateCalibration(calibration,m_profile.calibBase,m_profile.calibLength,error))return false;
     QVector<Segment> bootPrimary,appPrimary;
     m_targetPlan={};m_alternateTargetPlan={};
     m_bootAlternate.clear();m_appAlternate.clear();m_bootUsingB=m_appUsingB=false;
@@ -159,50 +140,32 @@ bool FlashJob::start(const FirmwareImage &app,const FirmwareImage &driverFile,co
         QVector<Segment> data,none;if(!FirmwareImage::planSlots(calibration,m_profile.calibBase,0,false,m_profile.calibLength,data,none,error))return false;
         m_calibIndex=m_segments.size();m_segments+=data;
     }
-    m_isV2=modern||!bootBundle.segments.isEmpty()||t008::looksLikeImage(app)||t008::looksLikeDriver(driver);
+    m_isV2=recognizedPackage||m_profile.isS32kV2()||!bootBundle.segments.isEmpty()||t008::looksLikeImage(app)||t008::looksLikeDriver(driver);
     if(!m_profile.fingerprintData.isEmpty()){
         const auto &fp=m_profile.fingerprintData;
         if(fp.size()!=19){error="F184 requires exactly 19 bytes";return false;}
         QString fpError;const QDate date(2000+quint8(fp[0]),quint8(fp[1]),quint8(fp[2]));
         if(t008::fingerprint(date,fp.mid(3),fpError).isEmpty()){error=fpError;return false;}
     }
-    if(!app.segments.isEmpty()&&modern){
-        auto prepare=[&](const QVector<Segment> &parts,t008::Plan &plan){
-            if(pagePackage){
-                plan.application=parts;
-                plan.version=parts.first().data.mid(46,9).split('\0').first();
-                plan.hasAppVersion=!plan.version.isEmpty();
-                return true;
+    if(!appPrimary.isEmpty()){
+        if(m_profile.isT008()||m_isV2){
+            FirmwareImage selected=app;
+            selected.segments=appPrimary;
+            if(!t008::images(selected,driver,m_targetPlan,error))return false;
+            if((m_profile.enabled("driver36")&&!m_profile.enabled("driver34"))||
+               (m_profile.enabled("app36")&&!m_profile.enabled("app34"))){
+                error="TransferData requires RequestDownload";
+                return false;
             }
-            FirmwareImage selected;selected.segments=parts;const auto a=parts.first().address;
-            const int slot=t010Layout&&parts.first().data.size()>87?quint8(parts.first().data[87]):-1;
-            return t008::completeApplication(selected,a,m_profile.applicationEraseLength,t010Layout,slot,plan,error,app.binary);
-        };
-        if(!prepare(appPrimary,m_targetPlan))return false;
-        if(!m_appAlternate.isEmpty()){if(!prepare(m_appAlternate,m_alternateTargetPlan))return false;m_appAlternate=m_alternateTargetPlan.application;}
-        m_appIndex=m_segments.size();m_segments+=m_targetPlan.application;
-    }else if(!app.segments.isEmpty()&&(m_profile.isT008()||m_isV2)){
-        FirmwareImage selected=app;selected.segments=appPrimary;
-        if(!t008::images(selected,driver,m_targetPlan,error))return false;
-        if(!m_profile.isT008())m_targetPlan.application=selected.segments;
-        if((m_profile.enabled("driver36")&&!m_profile.enabled("driver34"))||(m_profile.enabled("app36")&&!m_profile.enabled("app34"))){error="TransferData requires RequestDownload";return false;}
-        m_appIndex=m_segments.size();m_segments+=m_targetPlan.application;
-        if(!m_appAlternate.isEmpty()){
-            FirmwareImage alternate;alternate.segments=m_appAlternate;t008::Plan alternatePlan;
-            if(!t008::images(alternate,driver,alternatePlan,error))return false;if(!m_profile.isT008())alternatePlan.application=alternate.segments;m_appAlternate=alternatePlan.application;m_alternateTargetPlan=alternatePlan;
+            if(!m_appAlternate.isEmpty()){
+                selected.segments=m_appAlternate;
+                if(!t008::images(selected,driver,m_alternateTargetPlan,error))return false;
+            }
         }
-    }else if(!app.segments.isEmpty()){m_appIndex=m_segments.size();m_segments+=appPrimary;}
-    if(m_appIndex>=0){m_appUsingB=m_profile.applicationHasB&&m_profile.applicationBBase!=m_profile.applicationEraseBase&&appPrimary.first().address==m_profile.applicationBBase;}
-    QVector<Segment> allBoot=bootPrimary;allBoot+=m_bootAlternate;
-    QVector<Segment> allApp=appPrimary;allApp+=m_appAlternate;
-    // Validate every candidate before any erase, including the unused fallback slot.
-    if(modern&&!t010Layout&&!pagePackage){
-        QVector<QPair<Segment,quint32>> selected;
-        for(const auto &part:driver.segments)selected.append({part,ROM_MARKER_DRIVER});
-        for(const auto &part:allBoot)selected.append({part,ROM_MARKER_BOOT});
-        for(const auto &part:allApp)selected.append({part,ROM_MARKER_APP});
-        for(const auto &part:calibration.segments)selected.append({part,ROM_MARKER_CAL});
-        if(!FirmwareImage::validateMarkerSet(selected,error,app.binary))return false;
+        m_appIndex=m_segments.size();
+        m_segments+=appPrimary;
+        m_appUsingB=m_profile.applicationHasB && m_profile.applicationBBase!=m_profile.applicationEraseBase
+            && appPrimary.first().address==m_profile.applicationBBase;
     }
     if((!m_bootAlternate.isEmpty()||!m_appAlternate.isEmpty())&&!m_profile.enabled("erase")){error="Dual-slot images require the erase selection step";return false;}
     for(int i=0;i<m_segments.size();++i){

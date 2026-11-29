@@ -21,7 +21,8 @@ struct ChannelPageInitialValues {
     }
     static QJsonObject initialDownloadProfile(){
         QJsonObject checks,timeouts,errors;for(const auto &step:boot::downloadSteps()){
-            errors[step.id]=true;checks[step.id]=feedbackChecked;timeouts[step.id]=!boot::suppressesPositiveResponse(step.id)&&feedbackChecked;
+            errors[step.id]=boot::defaultErrorFrameCheck(QString::fromLatin1(step.id));
+            checks[step.id]=feedbackChecked;timeouts[step.id]=!boot::suppressesPositiveResponse(step.id)&&feedbackChecked;
         }
         return {{"flow","app"},{"stepEnabled",initialStepEnabled("app")},{"negativeResponseChecks",checks},{"timeoutChecks",timeouts},{"errorFrameChecks",errors},{"simulationOnly",false},
             {"keyProvider","seed-as-key"},{"keyLibrary",""},{"appSecurityLevel",0x01},{"securityLevel",0x11},

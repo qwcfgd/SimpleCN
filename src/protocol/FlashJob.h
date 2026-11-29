@@ -38,7 +38,7 @@ struct FlashProfile {
         return false;
     }
     bool checksNegativeResponse(const QString &step)const{return requiresNegativeResponseCheck(step)||negativeResponseChecks.value(step).toBool(isT008()||flow=="legacy");}
-    bool checksErrorFrame(const QString &id) const{return errorFrameChecks.value(id).toBool(true);}
+    bool checksErrorFrame(const QString &id) const{return errorFrameChecks.value(id).toBool(defaultErrorFrameCheck(id));}
     bool checksTimeout(const QString &step)const{
         return !suppressesPositiveResponse(step)&&!fixedUncheckedTimeout(step)&&timeoutChecks.value(step).toBool(isT008()||flow=="legacy");
     }
