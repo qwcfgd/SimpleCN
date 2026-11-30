@@ -7,6 +7,7 @@
 #include "SignalTransmitViewModel.h"
 namespace boot { struct FlashProfile; }
 namespace host {
+class DownloadIssues;
 class ChannelViewModel : public QObject {
     Q_OBJECT
 public:
@@ -42,7 +43,7 @@ public:
     QStringList logs()const{return m_logs;}
     bool setSettings(const ChannelSettings &);
     bool chooseImage(bool flash,const QString &path);
-    bool inspectDownloadFile(const QString &path,QString &suggestedRole,QString &error)const;
+    bool inspectDownloadFile(const QString &path,QString &suggestedRole,QString &error,DownloadIssues *issues=nullptr)const;
     bool updateDownloadFiles(const QJsonArray &,QString &error);
     static QStringList imageCandidates(const QString &path);
     bool exportLogs(const QString &,QString &error)const;
@@ -66,6 +67,7 @@ public slots:
     void toggleConnection();
     void refresh();
     void start();
+    void confirmDownloadPreflight(quint64 token,bool accepted);
     void cancel();
     void scanHeaders();
     void clearLogs();
@@ -76,6 +78,7 @@ signals:
     void settingsChanged();
     void logAdded(QString);
     void downloadPreflightFailed(QString);
+    void downloadPreflightConfirmation(quint64,QString);
     void logsCleared();
     void diagnosticDatabaseChanged();
     void diagnosticFinished(bool,QByteArray,QString);

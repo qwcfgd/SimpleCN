@@ -14,9 +14,17 @@
 namespace host {
 using namespace communication;
 static CanBusState observedCanState(CanBusState readStatus,CanBusState liveStatus){
-    if(liveStatus==CanBusState::BusOff)return liveStatus;
-    return readStatus==CanBusState::BusOff||readStatus==CanBusState::Warning||readStatus==CanBusState::Fatal
-        ?readStatus:liveStatus;
+    if(readStatus==CanBusState::BusOff||liveStatus==CanBusState::BusOff)return CanBusState::BusOff;
+    if(readStatus==CanBusState::Fatal||liveStatus==CanBusState::Fatal)return CanBusState::Fatal;
+    return readStatus==CanBusState::Warning?readStatus:liveStatus;
+}
+static bool pcanBusHeavy(unsigned long status){
+    return (status&~PCAN_ERROR_QRCVEMPTY)==PCAN_ERROR_BUSHEAVY;
+}
+static bool pcanResetWarning(CanBusState observed,unsigned long readStatus,CanBusState live,unsigned long liveStatus){
+    return (observed==CanBusState::Warning||live==CanBusState::Warning)
+        && (observed!=CanBusState::Warning||pcanBusHeavy(readStatus))
+        && (live!=CanBusState::Warning||pcanBusHeavy(liveStatus));
 }
 static bool downloadInputsReady(const ChannelSettings &s){
     if(s.downloadFiles.isEmpty())return imageReady(s.applicationPath)&&imageReady(s.flashPath);
@@ -207,10 +215,12 @@ void ChannelWorker::createSession() {
     });
     connect(m_session.get(),&SoftwareChannel::healthChanged,this,[this](Health health,const QString &detail){
         if(m_can){
-            const auto observed=m_can->classifyStatus(m_can->lastErrorCode());const auto live=m_can->busState();
+            const auto status=m_can->lastErrorCode();
+            const auto observed=m_can->classifyStatus(status);
+            const auto live=m_can->busState();
             if(live!=CanBusState::Unsupported){
                 const auto state=observedCanState(observed,live);
-                handleCanState(state,detail);return;
+                handleCanState(state,detail,pcanResetWarning(observed,status,live,m_can->lastErrorCode()));return;
             }
         }
         if(m_lin && m_running && health!=Health::Ready && health!=Health::Sleeping)
@@ -246,7 +256,10 @@ void ChannelWorker::stopReceiveNotifier(){
     if(m_receivePump)m_receivePump->stop();
     delete m_canNotifier;m_canNotifier=nullptr;
 }
-bool ChannelWorker::handleCanState(CanBusState state,const QString &detail){
+bool ChannelWorker::waitingForCanReset() const{
+    return m_job&&m_job->waitingForCanReset();
+}
+bool ChannelWorker::handleCanState(CanBusState state,const QString &detail,bool resetWarning){
     if(state==CanBusState::Unsupported)return false;
     // A warning alone does not invalidate an explicitly observed Bus-Off on
     // this connection. Ready or closing the binding clears it.
@@ -264,7 +277,10 @@ bool ChannelWorker::handleCanState(CanBusState state,const QString &detail){
     const QString reason=state==CanBusState::BusOff?QStringLiteral("CAN controller is Bus-Off"):
         detail.isEmpty()?QStringLiteral("CAN bus or adapter error; transmission stopped"):detail;
     if(state==CanBusState::Fatal)m_canStartAfterReconnect=false;
-    if(!m_canStartAfterReconnect){
+    // The reset guard starts only after a confirmed 51 01. No diagnostic
+    // request is in flight, and the job will poll readiness before sending.
+    const bool deferWarning=resetWarning&&state==CanBusState::Warning&&waitingForCanReset();
+    if(!m_canStartAfterReconnect&&!deferWarning){
         const bool firstWarning=!m_canBlocked;
         m_canBlocked=true;
         if(firstWarning){
@@ -372,6 +388,7 @@ void ChannelWorker::startPreview(ChannelSettings s) {
     withCanStartPermission(true,[this,s]{
     m_operations.acquire(OperationCoordinator::Task::Download);
     m_settings=s;m_progress=0;m_round=0;m_totalRounds=s.repeatDownloadEnabled?s.repeatDownloadCount:1;m_running=true;
+    m_confirmedImages.clear();
     if(s.bus==Bus::Can&&!s.simulation)m_receive->setInterval(m_canNotifier?20:1);
     emit logMessage(s.simulation?QString("开始模拟下载，共 %1 次；不访问物理总线。").arg(m_totalRounds):QString("开始真实 %1 下载，共 %2 次。").arg(s.bus==Bus::Can?"CAN":"LIN").arg(m_totalRounds));
     beginPreviewRound();emit commandFinished();
@@ -396,13 +413,15 @@ void ChannelWorker::restoreCanErrorReception(){
     }
     m_canDownloadReception=false;
 }
-void ChannelWorker::failPreview(const QString &reason) {
+void ChannelWorker::failPreview(const QString &reason,const QString &statusDetail) {
+    m_pendingImages.clear();
     restoreCanErrorReception();
     m_afterWake={};
     m_operations.release(OperationCoordinator::Task::Download);
     if(m_job)m_job->cancel();
     m_repeat->stop();m_running=m_waiting=false;m_receive->setInterval(20);
-    emit taskChanged(TaskState::Failed,m_progress,"下载停止 · "+reason);emit logMessage((m_totalRounds>1?QString("\u91cd\u590d\u4e0b\u8f7d\u5df2\u505c\u6b62\uff1a"):QString("\u4e0b\u8f7d\u5df2\u505c\u6b62\uff1a"))+reason);
+    emit taskChanged(TaskState::Failed,m_progress,"下载停止 · "+(statusDetail.isEmpty()?reason:statusDetail));
+    emit logMessage((m_totalRounds>1?QString("\u91cd\u590d\u4e0b\u8f7d\u5df2\u505c\u6b62\uff1a"):QString("\u4e0b\u8f7d\u5df2\u505c\u6b62\uff1a"))+reason);
 }
 void ChannelWorker::completeRound(const QString &result) {
     restoreCanErrorReception();
@@ -421,6 +440,7 @@ void ChannelWorker::completeRound(const QString &result) {
     }
 }
 void ChannelWorker::clearProtocol(){
+    m_pendingImages.clear();
     m_firstLinWrite.clear();m_firstLinStep.clear();
     restoreCanErrorReception();
     m_afterWake={};
@@ -440,7 +460,7 @@ void ChannelWorker::beginDownload(){
     boot::FlashProfile profile;
     if(!boot::FlashProfile::fromJson(m_settings.downloadProfile,profile,error)){failPreview(error);return;}
     const auto rejectPreflight=[this](const QString &detail){
-        failPreview(detail);
+        failPreview(detail,QStringLiteral("下载前核对失败"));
         emit downloadPreflightFailed(detail);
     };
     DownloadProduct product;
@@ -456,6 +476,9 @@ void ChannelWorker::beginDownload(){
     }
     // effectiveDownloadFiles orders FlashDriver before the other members.
     QByteArray driverStage;
+    DownloadIssues issues;
+    QSet<quint32> singlePackages;
+    bool cannotSend=false;
     for(const auto &value:files){
         const auto row=value.toObject();
         const auto role=row.value("role").toString();
@@ -471,20 +494,45 @@ void ChannelWorker::beginDownload(){
         const auto lengthText=kind==ROM_MARKER_BOOT?m_settings.bootEraseLength:kind==ROM_MARKER_CAL?m_settings.calibLength:
             kind==ROM_MARKER_APP?m_settings.applicationLength:QString();
         const auto base=baseText.toUInt(nullptr,16);
-        if(!boot::FirmwareImage::load(path,base,image,error)){
-            rejectPreflight(downloadCheckDetail(path,downloadRoleName(kind),QStringLiteral("未识别"),
-                QStringLiteral("文件"),error,QStringLiteral("可读取的 BIN 或 Intel HEX")));
-            return;
+        boot::PackageIssue issue=boot::PackageIssue::None;
+        if(!boot::FirmwareImage::load(path,base,image,error,&issue)){
+            if(issue==boot::PackageIssue::Io)issues.addReadError(path,error);
+            else issues.add(issue,path,issue==boot::PackageIssue::TypeUnknown?0:kind);
+            cannotSend=true;
+            continue;
         }
-        if(!product.check(image,path,kind,driverStage,error)){rejectPreflight(error);return;}
+        const bool appOrBoot=kind==ROM_MARKER_APP||kind==ROM_MARKER_BOOT;
+        const bool recognized=product.check(image,path,kind,driverStage,issues,issue);
+        bool single=!recognized;
+        if(single&&!appOrBoot&&!DownloadIssues::isInformationIssue(issue)){
+            cannotSend=true;
+            continue;
+        }
         QVector<boot::Segment> primary,alternate;
-        if(!boot::FirmwareImage::planSlots(image,base,bText.toUInt(nullptr,16),!bText.isEmpty(),
-                                         lengthText.toUInt(nullptr,16),primary,alternate,error)){
-            rejectPreflight(downloadCheckDetail(path,downloadRoleName(kind),
-                QStringLiteral("按配置映射"),QStringLiteral("下载地址"),error,
-                QStringLiteral("完整成员与用户配置的目标地址一致")));
-            return;
+        const auto plan=[&](bool singleMember){
+            return boot::FirmwareImage::planSlots(image,base,bText.toUInt(nullptr,16),!bText.isEmpty(),
+                lengthText.toUInt(nullptr,16),primary,alternate,error,&issue,singleMember);
+        };
+        bool planned=plan(single);
+        if(!planned&&!single&&appOrBoot){
+            issues.add(issue,path,kind);
+            single=true;
+            planned=plan(true);
         }
+        if(!planned){
+            issues.add(issue,path,kind);
+            cannotSend=true;
+        }else if(single)singlePackages.insert(kind);
+    }
+    const auto detail=issues.text();
+    if(cannotSend){
+        rejectPreflight(detail);
+        return;
+    }
+    const auto imageKey=driver.sha256+bootBundle.sha256+calibration.sha256+application.sha256;
+    if(!m_confirmedImages.isEmpty()&&m_confirmedImages!=imageKey){
+        rejectPreflight(QStringLiteral("下载文件已变更，请重新开始下载。"));
+        return;
     }
     if((profile.isT008()||profile.isS32kV2()||boot::t008::looksLikeImage(application)||boot::t008::looksLikeDriver(driver))&&
        ((profile.enabled("driver36")&&!profile.enabled("driver34"))||(profile.enabled("app36")&&!profile.enabled("app34")))){failPreview("TransferData requires RequestDownload");return;}
@@ -516,6 +564,15 @@ void ChannelWorker::beginDownload(){
     }
     emit logMessage(QString("镜像快照 %1 B · SHA256 %2 · 配置 %3").arg(application.size).arg(QString::fromLatin1(application.sha256.toHex())).arg(profile.name));
     m_job.reset(new boot::FlashJob(*m_uds,profile,std::move(key)));
+    if(m_can&&!m_settings.simulation&&m_session->configuration().hardwareKey.startsWith("can:")){
+        m_job->setCanResetReadiness([this]{
+            const auto state=m_can->busState();
+            const auto status=m_can->lastErrorCode();
+            const bool ready=state==CanBusState::Ready||state==CanBusState::Unsupported;
+            handleCanState(state,ready?QString():m_can->lastErrorText(),pcanBusHeavy(status));
+            return ready&&!m_canBlocked;
+        },m_settings.p2Ms);
+    }
     connect(m_job.get(),&boot::FlashJob::transferPlanned,this,&ChannelWorker::logMessage);
     connect(m_job.get(),&boot::FlashJob::notice,this,&ChannelWorker::logMessage);
     connect(m_job.get(),&boot::FlashJob::stepEvent,this,&ChannelWorker::logMessage);
@@ -523,10 +580,37 @@ void ChannelWorker::beginDownload(){
         if(!m_running)return;m_progress=value;emit taskChanged(TaskState::Running,value,QString("第 %1/%2 次 · %3").arg(m_round).arg(m_totalRounds).arg(step));
     });
     connect(m_job.get(),&boot::FlashJob::finished,this,[this](bool ok,const QString &why){if(ok)completeRound(why);else failPreview(why);});
+    if(!m_job->prepare(application,driver,bootBundle,calibration,singlePackages,error)){
+        rejectPreflight(error);
+        return;
+    }
+    if(!detail.isEmpty()&&m_confirmedImages.isEmpty()){
+        QStringList choice;
+        if(singlePackages.contains(ROM_MARKER_APP))choice.append(QStringLiteral("App以单包解析"));
+        if(singlePackages.contains(ROM_MARKER_BOOT))choice.append(QStringLiteral("Boot以单包解析"));
+        choice.append(issues.hasInformationIssue()?QStringLiteral("信息不匹配，依然下载？"):
+                      QStringLiteral("依然下载？"));
+        m_pendingImages=imageKey;
+        emit downloadPreflightConfirmation(++m_preflightToken,detail+QStringLiteral("\n\n")+choice.join(QStringLiteral("；")));
+        return;
+    }
+    beginPreparedDownload();
+}
+
+void ChannelWorker::confirmDownloadPreflight(quint64 token,bool accepted){
+    if(!m_running||m_pendingImages.isEmpty()||token!=m_preflightToken)return;
+    if(!accepted){cancelTask();return;}
+    m_confirmedImages=std::move(m_pendingImages);
+    m_pendingImages.clear();
+    emit logMessage(QStringLiteral("已确认本次下载文件预检提示。"));
+    beginPreparedDownload();
+}
+
+void ChannelWorker::beginPreparedDownload(){
     // Keep the first business request out of the wake-up interval. The job
     // identity also invalidates this continuation after cancel/restart/close.
     const QPointer<boot::FlashJob> job(m_job.get());
-    auto start=[this,job,application=std::move(application),driver=std::move(driver),bootBundle=std::move(bootBundle),calibration=std::move(calibration)]{
+    auto start=[this,job]{
         if(!m_running||!job||job.data()!=m_job.get()||!m_session||m_session->state()!=ConnectionState::Connected)return;
         if(m_can && !m_settings.simulation){
             if(!m_can->setDownloadErrorReception(true)){
@@ -534,7 +618,7 @@ void ChannelWorker::beginDownload(){
             }
             m_canDownloadReception=true;
         }
-        QString why;if(!job->start(application,driver,bootBundle,calibration,why))failPreview(why);
+        QString why;if(!job->startPrepared(why))failPreview(why);
     };
     if(m_settings.bus==Bus::Lin&&!m_settings.simulation){
         const auto wake=m_lin->wakeUp(&m_wakeEarliestHeaderUs);
@@ -815,6 +899,7 @@ void ChannelWorker::beginManualDiagnostic(ChannelSettings settings,diag::Request
 }
 
 void ChannelWorker::cancelTask() {
+    m_pendingImages.clear();
     restoreCanErrorReception();
     if(m_running || m_manualBusy || m_scanning)noteLinCancel("cancelTask");
     m_afterWake={};
@@ -957,7 +1042,10 @@ void ChannelWorker::receive() {
         // slow empty reads that can explain gaps before the next received frame.
         if(m_traceEnabled&&n==0&&readDurationUs>=10000){TraceTiming timing;timing.hardwareOperation="CAN_READ_EMPTY_SLOW";timing.hardwareDurationUs=readDurationUs;if(!traceRecord("PROFILE",0,0,{},false,timing))return;}
         const auto status=m_can->lastErrorCode();const auto statusText=m_can->lastErrorText();
-        const auto observed=m_can->classifyStatus(status);
+        // PCAN Read discards an invalid incoming message. During confirmed
+        // reset settling it is not a controller fault; GetStatus still is.
+        const bool resetTail=waitingForCanReset()&&status==PCAN_ERROR_ILLDATA;
+        const auto observed=resetTail?CanBusState::Ready:m_can->classifyStatus(status);
         QElapsedTimer statusTimer;if(m_traceEnabled)statusTimer.start();
         const auto polled=m_can->busState();
         const auto liveStatus=m_can->lastErrorCode();
@@ -966,12 +1054,12 @@ void ChannelWorker::receive() {
         bool batchFault=false;
         if(supported){
             const auto state=observedCanState(observed,polled);
-            if(state!=CanBusState::Ready&&!m_canBlocked&&m_traceEnabled){
+            if((state!=CanBusState::Ready||resetTail)&&!m_canBlocked&&m_traceEnabled){
                 TraceTiming readTiming;readTiming.hardwareOperation=QString("CAN_READ_STATUS_0x%1").arg(status,0,16);readTiming.hardwareDurationUs=readDurationUs;
                 TraceTiming liveTiming;liveTiming.hardwareOperation=QString("CAN_GET_STATUS_0x%1").arg(liveStatus,0,16);liveTiming.hardwareDurationUs=statusDurationUs;
                 if(!traceRecord("PROFILE",0,0,{},false,readTiming)||!traceRecord("PROFILE",0,0,{},false,liveTiming))return;
             }
-            batchFault=handleCanState(state,statusText);
+            batchFault=handleCanState(state,statusText,pcanResetWarning(observed,status,polled,liveStatus))||resetTail;
         }else{
             batchFault=status!=PCAN_ERROR_OK&&status!=PCAN_ERROR_QRCVEMPTY;
             if(m_canTransport&&batchFault)m_canTransport->linkFailed(statusText);
@@ -982,12 +1070,13 @@ void ChannelWorker::receive() {
         for(DWORD i=0;i<n;++i){
             const auto reported=m_can->statusFrame(messages[i]);
             if(reported!=CanBusState::Unsupported&&reported!=CanBusState::Ready){
+                const auto &m=messages[i];
+                const quint32 raw=(quint32(m.DATA[0])<<24)|(quint32(m.DATA[1])<<16)|(quint32(m.DATA[2])<<8)|quint32(m.DATA[3]);
                 if(!m_canBlocked&&m_traceEnabled){
-                    const auto &m=messages[i];const quint32 raw=(quint32(m.DATA[0])<<24)|(quint32(m.DATA[1])<<16)|(quint32(m.DATA[2])<<8)|quint32(m.DATA[3]);
                     TraceTiming timing;timing.hardwareOperation=QString("CAN_STATUS_FRAME_0x%1").arg(raw,0,16);timing.hardwareDurationUs=readDurationUs;
                     if(!traceRecord("PROFILE",0,0,{},false,timing))return;
                 }
-                batchFault=handleCanState(reported,"PCAN status frame")||batchFault;
+                batchFault=handleCanState(reported,"PCAN status frame",pcanBusHeavy(raw))||batchFault;
             }
         }
         for(DWORD i=0;i<n;++i) {

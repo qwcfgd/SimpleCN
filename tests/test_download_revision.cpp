@@ -121,7 +121,7 @@ private slots:
         connect(&poll,&QTimer::timeout,&page,[&]{auto d=page.findChild<QDialog*>("downloadSettingsDialog");if(!d)return;sawDialog=true;if(!d->isVisible())return;sawVisible=true;
             if(!d->findChild<QCheckBox*>("timeout_app34"))return;inspected=true;
             for(const auto id:{"pre2701","bootSeed","driver34","driver36","driver37","app34","app36","app37"}){auto c=d->findChild<QCheckBox*>(QString("negative_")+id);if(!c||!c->isChecked()||c->isEnabled())errors<<QString("negative_%1").arg(id);}
-            for(const auto id:{"pre2702","bootKey"}){auto c=d->findChild<QCheckBox*>(QString("negative_")+id);if(!c||c->isChecked()||!c->isEnabled())errors<<QString("negative_%1").arg(id);}
+            for(const auto id:{"pre2702","bootKey"}){auto c=d->findChild<QCheckBox*>(QString("negative_")+id);if(!c||!c->isChecked()||!c->isEnabled())errors<<QString("negative_%1").arg(id);}
             for(const auto id:{"pre2701","pre2702","bootSeed","bootKey","driver34","app34"}){auto c=d->findChild<QCheckBox*>(QString("timeout_")+id);if(!c||c->isChecked()||c->isEnabled())errors<<QString("timeout_%1").arg(id);}
             poll.stop();d->reject();});
         QTimer::singleShot(15000,&page,[&]{guardFired=true;if(auto d=qobject_cast<QDialog*>(QApplication::activeModalWidget()))d->reject();});poll.start();
@@ -391,15 +391,108 @@ private slots:
         PluginKey key("missing-provider.dll");QString error;
         QVERIFY(key.calculate(1,QByteArray(),error).isEmpty());QVERIFY(!error.isEmpty());
     }
+    void legacyOnlineDefaultsMigrate(){
+        auto channel=ChannelSettings::defaults(communication::Bus::Can).toJson();
+        channel["requestId"]="7E0";
+        channel["responseId"]="7E8";
+        auto profile=channel["downloadProfile"].toObject();
+        profile["resetWaitMs"]=1000;
+        QJsonObject negative,timeouts;
+        for(const auto &step:downloadSteps()){
+            negative[step.id]=requiresNegativeResponseCheck(QString::fromLatin1(step.id));
+            timeouts[step.id]=false;
+        }
+        profile["negativeResponseChecks"]=negative;
+        profile["timeoutChecks"]=timeouts;
+        channel["downloadProfile"]=profile;
+        auto custom=channel;
+        custom["softwareId"]="CAN02";
+        custom["downloadTxId"]="7E0";
+        custom["downloadRxId"]="7E8";
+        profile["resetWaitMs"]=2300;
+        timeouts["post14"]=true;
+        profile["timeoutChecks"]=timeouts;
+        custom["downloadProfile"]=profile;
+        const auto path=temp.filePath("legacy-t010-defaults.json");
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write(QJsonDocument(QJsonObject{{"version",3},{"channels",QJsonArray{channel,custom}}}).toJson())>0);
+        file.close();
+        SettingsStore store(path);
+        QVector<ChannelSettings> loaded;
+        QString error;
+        QVERIFY2(store.load(loaded,error),qPrintable(error));
+        QCOMPARE(loaded.size(),2);
+        QCOMPARE(loaded[0].requestId,QString("715"));
+        QCOMPARE(loaded[0].responseId,QString("795"));
+        QCOMPARE(loaded[0].downloadProfile["resetWaitMs"].toInt(),1500);
+        QVERIFY(loaded[0].downloadProfile["negativeResponseChecks"].toObject()["reset"].toBool());
+        QVERIFY(loaded[0].downloadProfile["timeoutChecks"].toObject()["post1003"].toBool());
+        QCOMPARE(loaded[1].requestId,QString("7E0"));
+        QCOMPARE(loaded[1].downloadTxId,QString("7E0"));
+        QCOMPARE(loaded[1].downloadRxId,QString("7E8"));
+        QCOMPARE(loaded[1].downloadProfile["resetWaitMs"].toInt(),2300);
+        QVERIFY(loaded[1].downloadProfile["timeoutChecks"].toObject()["post14"].toBool());
+        QVERIFY(!loaded[1].downloadProfile["timeoutChecks"].toObject()["post1003"].toBool());
+        loaded[0].requestId="7E0";
+        loaded[0].responseId="7E8";
+        QVERIFY2(store.save(loaded,error),qPrintable(error));
+        QVERIFY2(store.load(loaded,error),qPrintable(error));
+        QCOMPARE(loaded[0].requestId,QString("7E0"));
+        QCOMPARE(loaded[0].responseId,QString("7E8"));
+    }
+    void postResetWaitsForCanReady_data(){
+        QTest::addColumn<QString>("outcome");
+        for(const auto result:{"ready","not-ready","no-post-response"})QTest::newRow(result)<<QString(result);
+    }
+    void postResetWaitsForCanReady(){
+        QFETCH(QString,outcome);
+        auto settings=profile("app",true);
+        settings.resetWaitMs=60;
+        WireBench bench(settings);
+        FlashJob job(bench.session,settings,std::make_unique<SimulationKey>());
+        QElapsedTimer sinceReset;
+        connect(&bench.session,&UdsSession::trace,&job,[&](bool tx,const QByteArray &pdu){
+            if(!tx&&pdu.startsWith(hex("5101")))sinceReset.start();
+        });
+        qint64 firstPoll=-1;
+        job.setCanResetReadiness([&]{
+            if(firstPoll<0)firstPoll=sinceReset.elapsed();
+            if(outcome=="not-ready"||sinceReset.elapsed()<settings.resetWaitMs+30)return false;
+            if(outcome=="no-post-response")bench.ecu.faults.dropService=0x10;
+            return true;
+        },150);
+        QSignalSpy done(&job,&FlashJob::finished);
+        QString error;
+        QVERIFY2(job.start(image(0xff00,16),{},error),qPrintable(error));
+        QVERIFY(waitForTest([&]{return done.count()==1;},6000));
+        QVERIFY(sinceReset.isValid());
+        QVERIFY(firstPoll>=settings.resetWaitMs);
+        const auto resetIndex=bench.ecu.requests.indexOf(hex("1101"));
+        QVERIFY(resetIndex>=0);
+        const auto after=bench.ecu.requests.mid(resetIndex+1);
+        if(outcome=="not-ready"){
+            QVERIFY(after.isEmpty());
+            QVERIFY(done[0][1].toString().contains("did not recover"));
+        }else{
+            QVERIFY(!after.isEmpty());
+            QCOMPARE(after.first(),hex("1003"));
+            if(outcome=="no-post-response"){
+                QCOMPARE(after.size(),1);
+                QVERIFY(done[0][1].toString().contains("timeout"));
+            }
+        }
+        QCOMPARE(done[0][0].toBool(),outcome=="ready");
+    }
     void defaultsAndDownloadDialog(){
         auto defaults=ChannelSettings::defaults(communication::Bus::Lin);QString error;
         ChannelSettings loaded;QVERIFY(ChannelSettings::fromJson(QJsonObject{{"bus","LIN"}},loaded,error));
-        QCOMPARE(defaults.applicationAddress,QString("0001A000"));
+        QCOMPARE(defaults.applicationAddress,QString("00018000"));
         QCOMPARE(loaded.applicationAddress,QString("00020000"));
-        auto expectedLegacy=defaults.toJson();expectedLegacy["applicationAddress"]="00020000";expectedLegacy["applicationLength"]="00057000";expectedLegacy["bootEraseLength"]="0000F000";expectedLegacy["bootBAddress"]="0006D000";
+        auto expectedLegacy=defaults.toJson();expectedLegacy["applicationAddress"]="00020000";expectedLegacy["applicationLength"]="00057000";expectedLegacy["bootEraseLength"]="0000F000";expectedLegacy["bootBAddress"]="0006D000";expectedLegacy["applicationBAddress"]="";expectedLegacy["calibLength"]="00001000";
         QCOMPARE(loaded.toJson(),expectedLegacy);
         ChannelSettings roundTrip;QVERIFY(ChannelSettings::fromJson(defaults.toJson(),roundTrip,error));
-        QCOMPARE(roundTrip.toJson(),defaults.toJson());QCOMPARE(defaults.nad,QString("01"));
+        QCOMPARE(roundTrip.toJson(),defaults.toJson());QCOMPARE(defaults.nad,QString("5F"));
         QVERIFY(defaults.flashRequired);
         QVERIFY(!defaults.rxdEnabled);QVERIFY(!defaults.toJson()["rxdEnabled"].toBool());
         QCOMPARE(defaults.downloadProfile["flow"].toString(),QString("app"));
@@ -408,9 +501,9 @@ private slots:
         QCOMPARE(defaults.downloadProfile["securityLevel"].toInt(),0x11);
         for(const auto &step:downloadSteps()){
             QVERIFY(defaults.downloadProfile["stepEnabled"].toObject()[step.id].toBool());
-            QCOMPARE(defaults.downloadProfile["negativeResponseChecks"].toObject()[step.id].toBool(),boot::requiresNegativeResponseCheck(QString::fromLatin1(step.id))||ChannelPageInitialValues::feedbackChecked);
-            QCOMPARE(defaults.downloadProfile["timeoutChecks"].toObject()[step.id].toBool(),
-                !suppressesPositiveResponse(step.id)&&ChannelPageInitialValues::feedbackChecked);
+            const auto id=QString::fromLatin1(step.id);
+            QVERIFY(defaults.downloadProfile["negativeResponseChecks"].toObject()[step.id].toBool());
+            QCOMPARE(defaults.downloadProfile["timeoutChecks"].toObject()[step.id].toBool(),!suppressesPositiveResponse(id)&&!boot::fixedUncheckedTimeout(id));
         }
         MainWindow window(temp.path()+"/channels.json",true);window.setAttribute(Qt::WA_DontShowOnScreen);window.show();
         auto vm=window.canChannel();auto page=window.findChild<ChannelPage*>("canPage");
@@ -464,16 +557,17 @@ private slots:
                 auto defaultTimeout=dialog->findChild<QLabel*>("download_default_timeout_"+QString(step.id));
                 QVERIFY(!defaultEnable);QVERIFY(!defaultNegative);QVERIFY(!defaultTimeout);
                 const auto id=QString::fromLatin1(step.id);const bool forcedNegative=boot::requiresNegativeResponseCheck(id);
-                QCOMPARE(negative->isEnabled(),!forcedNegative);QCOMPARE(negative->isChecked(),forcedNegative);
-                QCOMPARE(timeout->isEnabled(),!suppressesPositiveResponse(id)&&!boot::fixedUncheckedTimeout(id));QVERIFY(!timeout->isChecked());
+                const bool optionalTimeout=!suppressesPositiveResponse(id)&&!boot::fixedUncheckedTimeout(id);
+                QCOMPARE(negative->isEnabled(),!forcedNegative);QVERIFY(negative->isChecked());
+                QCOMPARE(timeout->isEnabled(),optionalTimeout);QCOMPARE(timeout->isChecked(),optionalTimeout);
                 int row=0,column=0,rowSpan=0,columnSpan=0;
                 stepGrid->getItemPosition(stepGrid->indexOf(stepEnable),&row,&column,&rowSpan,&columnSpan);
                 const int rowsPerColumn=(downloadSteps().size()+1)/2;
-                QCOMPARE(row,i%rowsPerColumn+1);QCOMPARE(column,(i/rowsPerColumn)*5+1);
+                QCOMPARE(row,i%rowsPerColumn+1);QCOMPARE(column,(i/rowsPerColumn)*6+1);
                 stepGrid->getItemPosition(stepGrid->indexOf(negative),&row,&column,&rowSpan,&columnSpan);
-                QCOMPARE(row,i%rowsPerColumn+1);QCOMPARE(column,(i/rowsPerColumn)*5+2);
+                QCOMPARE(row,i%rowsPerColumn+1);QCOMPARE(column,(i/rowsPerColumn)*6+2);
                 stepGrid->getItemPosition(stepGrid->indexOf(timeout),&row,&column,&rowSpan,&columnSpan);
-                QCOMPARE(row,i%rowsPerColumn+1);QCOMPARE(column,(i/rowsPerColumn)*5+3);
+                QCOMPARE(row,i%rowsPerColumn+1);QCOMPARE(column,(i/rowsPerColumn)*6+3);
             }
             const auto labels=dialog->findChildren<QLabel*>();bool has27Dll=false,hasOldDllText=false;
             for(const auto value:labels){has27Dll|=value->text()=="27 DLL";hasOldDllText|=value->text().contains("External Generate",Qt::CaseInsensitive);}

@@ -1,4 +1,4 @@
-#include "protocol/PagePackage.h"
+#include "infrastructure/DownloadProduct.h"
 #include "ChannelViewModel.h"
 #include <QDir>
 #include <QSaveFile>
@@ -73,6 +73,7 @@ ChannelViewModel::ChannelViewModel(ChannelSettings settings,QObject *parent,Chan
     connect(m_model,&ChannelModel::signalStatus,this,[this](signal::RunStatus status){if(!signal::active(status.state)&&!status.cleanupPending)flushMonitorFrames();});
     connect(m_model,&ChannelModel::logMessage,this,&ChannelViewModel::log);
     connect(m_model,&ChannelModel::downloadPreflightFailed,this,&ChannelViewModel::downloadPreflightFailed);
+    connect(m_model,&ChannelModel::downloadPreflightConfirmation,this,&ChannelViewModel::downloadPreflightConfirmation);
     connect(m_model,&ChannelModel::taskChanged,this,[this](TaskState state,int progress,QString text){
         m_downloadStartBlocked=false;
         m_task=state;m_progress=progress;m_taskText=std::move(text);emit changed();
@@ -233,6 +234,9 @@ void ChannelViewModel::start(){
     }
     m_downloadStartBlocked=false;m_error.clear();m_pending=true;m_model->previewRequested(m_settings);emit changed();
 }
+void ChannelViewModel::confirmDownloadPreflight(quint64 token,bool accepted){
+    emit m_model->preflightDecisionRequested(token,accepted);
+}
 void ChannelViewModel::cancel(){
     if(m_signals->running())m_signals->stop();
     if(m_repeatActive){m_repeatActive=false;m_diagnosticRepeatTimer.stop();m_diagnosticResult+="\n自动重发已停止";log("自动重发已停止");}
@@ -270,12 +274,27 @@ bool ChannelViewModel::flashProfile(boot::FlashProfile &profile,QString &error) 
 bool ChannelViewModel::exportFrames(const QString &path,const FrameBatch &snapshot,QString &error,const PeakReadBatch &raw)const{
     return TraceExporter::write(path,snapshot,error,{},raw);
 }
-bool ChannelViewModel::inspectDownloadFile(const QString &path,QString &suggestedRole,QString &error)const{
+bool ChannelViewModel::inspectDownloadFile(const QString &path,QString &suggestedRole,QString &error,DownloadIssues *issues)const{
     suggestedRole.clear();error.clear();boot::FirmwareImage image;
-    if(!boot::FirmwareImage::load(path,0x5000,image,error))return false;
+    DownloadIssues local;
+    auto &report=issues?*issues:local;
+    boot::PackageIssue issue=boot::PackageIssue::None;
+    if(!boot::FirmwareImage::load(path,0x5000,image,error,&issue)){
+        if(issue==boot::PackageIssue::Io)return false;
+        report.add(issue,path);
+        error=local.text();
+        return false;
+    }
     quint32 kind=0;
     QVector<boot::Segment> members;
-    if(!boot::page::inspect(image,kind,members,error))return false;
+    boot::page::Inspection details;
+    const bool parsed=boot::page::inspect(image,kind,members,error,&details);
+    if(!parsed){
+        // Readable files remain selectable. The download preflight reports
+        // their issues together and asks before using the selected role.
+        kind=details.type;
+        error.clear();
+    }
     switch(kind){
     case ROM_MARKER_DRIVER:suggestedRole="driver";break;
     case ROM_MARKER_APP:suggestedRole="app";break;

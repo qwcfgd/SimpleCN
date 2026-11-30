@@ -11,14 +11,17 @@ quint32 readBe(const QByteArray &b){quint32 n=0;for(unsigned char c:b)n=(n<<8)|c
 quint32 crc32(const QByteArray &b){
     return RomMarker_Crc32(reinterpret_cast<const quint8 *>(b.constData()),quint32(b.size()));
 }
-bool FirmwareImage::load(const QString &path,quint32 base,FirmwareImage &out,QString &error){
+bool FirmwareImage::load(const QString &path,quint32 base,FirmwareImage &out,QString &error,PackageIssue *issue){
     out={};error.clear();FirmwareImage result;QFile file(path);
-    auto fail=[&](const QString &why){error=why;return false;};
-    if(!file.open(QIODevice::ReadOnly))return fail("Cannot open image: "+file.errorString());
+    if(issue)*issue=PackageIssue::None;
+    auto fail=[&](const QString &why,PackageIssue category=PackageIssue::TypeUnknown){
+        error=why;if(issue)*issue=category;return false;
+    };
+    if(!file.open(QIODevice::ReadOnly))return fail("Cannot open image: "+file.errorString(),PackageIssue::Io);
     constexpr qint64 limit=64*1024*1024;
     if(file.size()<=0||file.size()>limit)return fail("Image must contain 1..64 MiB");
     const QByteArray raw=file.readAll();
-    if(file.error()!=QFileDevice::NoError)return fail(file.errorString());
+    if(file.error()!=QFileDevice::NoError)return fail(file.errorString(),PackageIssue::Io);
     const auto suffix=QFileInfo(path).suffix().toLower();
     if(suffix=="bin"){
         result.binary=true;
@@ -28,7 +31,9 @@ bool FirmwareImage::load(const QString &path,quint32 base,FirmwareImage &out,QSt
         for(QByteArray line:raw.split('\n')){
             ++lineNo;while(line.endsWith('\r'))line.chop(1);
             if(line.isEmpty())continue;
-            auto bad=[&](const QString &why){return fail(QString("HEX line %1: %2").arg(lineNo).arg(why));};
+            auto bad=[&](const QString &why,PackageIssue category=PackageIssue::TypeUnknown){
+                return fail(QString("HEX line %1: %2").arg(lineNo).arg(why),category);
+            };
             if(!line.startsWith(':')||line.size()<11||((line.size()-1)%2))return bad("Invalid record");
             for(int i=1;i<line.size();++i)if(!((line[i]>='0'&&line[i]<='9')||(line[i]>='A'&&line[i]<='F')||(line[i]>='a'&&line[i]<='f')))return bad("Non-hex digit");
             const auto b=QByteArray::fromHex(line.mid(1));const int n=quint8(b[0]);int sum=0;
@@ -42,14 +47,14 @@ bool FirmwareImage::load(const QString &path,quint32 base,FirmwareImage &out,QSt
             if(type==0){
                 if(n==0)continue;
                 const quint64 start=upper+offset,end=start+n;
-                if(offset+quint32(n)>0x10000||end>0x100000000ULL)return bad("Address overflow");
+                if(offset+quint32(n)>0x10000||end>0x100000000ULL)return bad("Address overflow",PackageIssue::AddressUnknown);
                 auto next=records.lowerBound(quint32(start));
-                if(next!=records.end()&&quint64(next.key())<end)return bad("Overlapping data");
-                if(next!=records.begin()){auto prev=next;--prev;if(quint64(prev.key())+quint64(prev.value().size())>start)return bad("Overlapping data");}
+                if(next!=records.end()&&quint64(next.key())<end)return bad("Overlapping data",PackageIssue::AddressConflict);
+                if(next!=records.begin()){auto prev=next;--prev;if(quint64(prev.key())+quint64(prev.value().size())>start)return bad("Overlapping data",PackageIssue::AddressConflict);}
                 records.insert(quint32(start),data);
             }else if(type==1){if(n!=0||offset)return bad("Invalid EOF");eof=true;}
-            else if(type==2||type==4){if(n!=2||offset)return bad("Invalid extended address");upper=quint64(readBe(data))<<(type==2?4:16);}
-            else if(type==3||type==5){if(n!=4||offset)return bad("Invalid entry address");}
+            else if(type==2||type==4){if(n!=2||offset)return bad("Invalid extended address",PackageIssue::AddressUnknown);upper=quint64(readBe(data))<<(type==2?4:16);}
+            else if(type==3||type==5){if(n!=4||offset)return bad("Invalid entry address",PackageIssue::AddressUnknown);}
             else return bad("Unsupported record type");
         }
         if(!eof)return fail("HEX EOF missing");
@@ -64,10 +69,12 @@ bool FirmwareImage::load(const QString &path,quint32 base,FirmwareImage &out,QSt
     result.sha256=hash.result();out=std::move(result);return true;
 }
 // The erase span is independent of the source data and is sent to the ECU.
-bool FirmwareImage::planSlots(const FirmwareImage &image,quint32 base,quint32 b,bool hasB,quint32 length,QVector<Segment> &primary,QVector<Segment> &alternate,QString &error){
+bool FirmwareImage::planSlots(const FirmwareImage &image,quint32 base,quint32 b,bool hasB,quint32 length,QVector<Segment> &primary,QVector<Segment> &alternate,QString &error,PackageIssue *issue,bool single){
     primary.clear();alternate.clear();error.clear();
+    if(issue)*issue=PackageIssue::AddressUnknown;
     if(image.segments.isEmpty()){error="Target image is empty";return false;}
     const auto sourceMismatch=[&](quint32 start,int bytes){
+        if(issue)*issue=PackageIssue::AddressConflict;
         auto hex=[](quint32 value){return QString("0x%1").arg(value,8,16,QChar('0'));};
         error=QString("HEX source start %1 (%2 bytes for 0x34) does not match configured start %3")
             .arg(hex(start)).arg(bytes).arg(hex(base));
@@ -77,7 +84,7 @@ bool FirmwareImage::planSlots(const FirmwareImage &image,quint32 base,quint32 b,
     };
     quint32 kind=0;
     QVector<Segment> members;
-    if(!page::inspect(image,kind,members,error))return false;
+    if(!single&&!page::inspect(image,kind,members,error))return false;
     if(members.isEmpty()){
         auto member=image.segments.first();
         if(image.segments.size()!=1 || member.data.isEmpty()){
@@ -88,9 +95,11 @@ bool FirmwareImage::planSlots(const FirmwareImage &image,quint32 base,quint32 b,
             return sourceMismatch(member.address,member.data.size());
         if(image.binary)member.address=base;
         primary.append(member);
+        if(issue)*issue=PackageIssue::None;
         return true;
     }
     if(members.size()>1 && (!hasB || base==b)){
+        if(issue&&hasB)*issue=PackageIssue::AddressConflict;
         error="A/B file needs two distinct configured destinations";
         return false;
     }
@@ -104,6 +113,7 @@ bool FirmwareImage::planSlots(const FirmwareImage &image,quint32 base,quint32 b,
         member.address=destination;
         (index==0?primary:alternate).append(member);
     }
+    if(issue)*issue=PackageIssue::None;
     return true;
 }
 bool FirmwareImage::loadTarget(const QString &path,quint32 base,quint32 b,bool hasB,quint32 length,FirmwareImage &out,QString &error){

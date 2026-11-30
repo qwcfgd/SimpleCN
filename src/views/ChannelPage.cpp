@@ -1,6 +1,7 @@
 #include <QUuid>
 #include <QSet>
 #include "ChannelPage.h"
+#include "infrastructure/DownloadProduct.h"
 #include "FixedCaptionButton.h"
 #include "localization/Language.h"
 #include "SignalTransmitPage.h"
@@ -56,6 +57,23 @@
 #include "protocol/FlashJob.h"
 namespace host {
 namespace {
+class DownloadStatusRegion final : public QWidget {
+protected:
+    bool event(QEvent *event) override {
+        const bool handled=QWidget::event(event);
+        const bool widthChanged=event->type()==QEvent::Resize &&
+            static_cast<QResizeEvent*>(event)->oldSize().width()!=width();
+        if(event->type()==QEvent::LayoutRequest||widthChanged){
+            if(auto *content=layout()){
+                const int height=content->hasHeightForWidth()
+                    ?content->totalHeightForWidth(width()):content->totalSizeHint().height();
+                const int limit=qMax(height,content->totalMinimumSize().height());
+                if(maximumHeight()!=limit)setMaximumHeight(limit);
+            }
+        }
+        return handled;
+    }
+};
 class SignalScrollArea final : public QScrollArea {
 public:
     explicit SignalScrollArea(SignalTransmitPage *page){
@@ -103,6 +121,14 @@ ChannelPage::ChannelPage(ChannelViewModel *vm,QWidget *parent):QWidget(parent),m
                            detail,QMessageBox::Ok,this);
         dialog.setTextFormat(Qt::PlainText);
         dialog.exec();
+    });
+    connect(vm,&ChannelViewModel::downloadPreflightConfirmation,this,[this](quint64 token,const QString &detail){
+        QMessageBox dialog(QMessageBox::Warning,Language::text(QStringLiteral("导入文件解析失败")),
+                           detail,QMessageBox::Ok|QMessageBox::Cancel,this);
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.setDefaultButton(QMessageBox::Cancel);
+        dialog.setEscapeButton(QMessageBox::Cancel);
+        m_vm->confirmDownloadPreflight(token,dialog.exec()==QMessageBox::Ok);
     });
     connect(vm,&ChannelViewModel::settingsChanged,this,[this](){if(!m_applying)loadSettings();});
     connect(vm,&ChannelViewModel::logAdded,m_log,[this](const QString &line){m_log->appendPlainText(Language::text(line));});
@@ -160,10 +186,8 @@ void ChannelPage::build() {
     imageGrid->setColumnStretch(1,1);
     auto downloadSplit=new QSplitter(Qt::Vertical);downloadSplit->setObjectName("downloadSplit");downloadSplit->setChildrenCollapsible(false);
     downloadLayout->addWidget(downloadSplit);downloadSplit->addWidget(m_images);
-    auto taskRegion=new QWidget;taskRegion->setObjectName("taskRegion");
+    auto taskRegion=new DownloadStatusRegion;taskRegion->setObjectName("taskRegion");
     auto runLayout=new QVBoxLayout(taskRegion);runLayout->setContentsMargins(8,0,0,0);runLayout->setSpacing(8);
-    // Equal flexible bands keep the progress bar vertically centered.
-    runLayout->addStretch();
     m_progress=new QProgressBar;m_progress->setObjectName("downloadProgress");m_progress->setRange(0,100);m_progress->setValue(0);m_progress->setMinimumHeight(22);
     auto progressRow=new QHBoxLayout;progressRow->addWidget(m_progress,1);runLayout->addLayout(progressRow);
     auto footer=new QHBoxLayout;footer->setSpacing(8);auto statusLayout=new QVBoxLayout;statusLayout->setSpacing(3);auto statusRow=new QHBoxLayout;statusRow->setSpacing(6);
@@ -174,7 +198,7 @@ void ChannelPage::build() {
     footer->addLayout(statusLayout,1);
     m_start=new FixedCaptionButton("下载",{"下载"});m_start->setObjectName("startButton");m_start->setProperty("primary",true);
     m_cancel=new QPushButton("停止");m_cancel->setObjectName("cancelButton");progressRow->addWidget(m_start);progressRow->addWidget(m_cancel);
-    auto lowerBand=new QVBoxLayout;lowerBand->setSpacing(0);lowerBand->addLayout(footer);lowerBand->addStretch();runLayout->addLayout(lowerBand,1);
+    runLayout->addLayout(footer);
     downloadSplit->addWidget(taskRegion);downloadSplit->setSizes({150,110});
     auto tasks=new QTabWidget;m_tasks=tasks;tasks->setObjectName("taskPages");tasks->setDocumentMode(true);
     tasks->tabBar()->setObjectName("taskTabBar");
@@ -673,22 +697,38 @@ void ChannelPage::addDownloadFiles(){
     const auto initial=QFileInfo(saved).isDir()?saved:QDir::homePath();
     const auto paths=QFileDialog::getOpenFileNames(this,"选择下载文件",initial,"Firmware (*.bin *.hex *.BIN *.HEX)");
     if(!paths.isEmpty())preferences.setValue("lastDirectory",QFileInfo(paths.last()).absolutePath());
+    DownloadIssues issues;
     for(const auto &path:paths){
         if(m_vm->busy())break;
         QString suggestedRole,error;
-        if(!m_vm->inspectDownloadFile(path,suggestedRole,error)){QMessageBox::warning(this,"无法读取下载文件",QFileInfo(path).fileName()+": "+error);continue;}
+        if(!m_vm->inspectDownloadFile(path,suggestedRole,error,&issues)){
+            if(!error.isEmpty())QMessageBox::warning(this,"无法读取下载文件",QFileInfo(path).fileName()+": "+error);
+            continue;
+        }
         QString choice;
         if(suggestedRole=="driver")choice="Driver";
         else if(suggestedRole=="app")choice="App";
         else if(suggestedRole=="boot")choice="Boot";
         else if(suggestedRole=="calib")choice="Calib";
-        else {bool ok=false;choice=QInputDialog::getItem(this,"无法自动识别文件类型",QFileInfo(path).fileName(),{"Driver","Boot","Calib","App"},0,false,&ok);if(!ok)continue;}
+        else {
+            bool ok=false;
+            choice=QInputDialog::getItem(this,"导入文件解析失败","无法识别下载包类型："+QFileInfo(path).fileName(),
+                                         {"Driver","Boot","Calib","App"},0,false,&ok);
+            if(!ok)continue;
+        }
         const auto role=choice=="Driver"?QString("driver"):choice=="Boot"?QString("boot"):choice=="Calib"?QString("calib"):QString("app");
         bool conflict=false;for(int row=0;row<m_imageTable->rowCount();++row)conflict|=m_imageTable->item(row,0)->data(Qt::UserRole).toString()==role;
         if(conflict){QMessageBox::warning(this,"下载类型冲突",choice+" 已有文件，未替换或删除任何已选内容。请先修改/删除冲突项后重新添加。");continue;}
         if(m_vm->busy())break;
         appendDownloadFile(role,path);
         saveDownloadFiles(); // Persist before the next modal prompt can trigger a settings refresh.
+    }
+    const auto detail=issues.text();
+    if(!detail.isEmpty()){
+        QMessageBox message(QMessageBox::Warning,Language::text(QStringLiteral("导入文件解析失败")),
+                            detail,QMessageBox::Ok,this);
+        message.setTextFormat(Qt::PlainText);
+        message.exec();
     }
 }
 void ChannelPage::removeDownloadFiles(){

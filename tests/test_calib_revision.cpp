@@ -16,6 +16,7 @@
 #include <QScrollArea>
 #include <QTableWidget>
 #include <QTemporaryDir>
+#include <QTimer>
 #include "protocol/FirmwareImage.h"
 #include "protocol/FlashJob.h"
 #include "protocol/SimulatedUdsEcu.h"
@@ -323,12 +324,25 @@ private slots:
         ChannelViewModel vm(s);ChannelPage page(&vm);page.show();auto model=vm.findChild<ChannelModel*>();QVERIFY(model);
         QSignalSpy frames(model,&ChannelModel::framesReceived);
         QTRY_VERIFY(vm.canConnect());vm.toggleConnection();QTRY_VERIFY(vm.connected()&&!vm.pending());
+        QString report;
+        QTimer dismissPreflight;
+        connect(&dismissPreflight,&QTimer::timeout,&page,[&]{
+            auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(!dialog||dialog->parentWidget()!=&page)return;
+            report=dialog->text();dialog->accept();
+        });
+        dismissPreflight.start(10);
         auto button=page.findChild<QPushButton*>("startButton");QVERIFY(button&&button->isEnabled());button->click();
         QTRY_COMPARE_WITH_TIMEOUT(vm.taskState(),TaskState::Failed,3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!report.isEmpty(),3000);
         const auto warnings=vm.logs().join('\n');
-        const QString configured=role=="driver"?s.flashAddress:role=="boot"?s.bootAddress:role=="calib"?s.calibAddress:s.applicationAddress;
-        QVERIFY2(warnings.contains("HEX")&&warnings.contains("00000123")&&warnings.contains(configured),qPrintable(warnings));
-        const auto *status=page.findChild<QLabel*>("taskText");QVERIFY(status);QVERIFY(status->text().contains("00000123"));
+        QString expected=QStringLiteral("无法识别下载包类型：other-file.bin,other-origin.hex");
+        if(role=="boot")expected.prepend(QStringLiteral("地址冲突：Boot；"));
+        if(role=="app")expected.prepend(QStringLiteral("地址冲突：App；"));
+        QCOMPARE(report,expected);
+        QVERIFY2(warnings.contains(report),qPrintable(warnings));
+        const auto *status=page.findChild<QLabel*>("taskText");QVERIFY(status);
+        QCOMPARE(status->text(),QStringLiteral("下载停止 · 下载前核对失败"));
         QCOMPARE(frames.size(),0);
         QVERIFY(hex.open(QIODevice::ReadOnly));QCOMPARE(hex.readAll(),QByteArray(":01012300AB30\n:00000001FF\n"));
     }
@@ -367,7 +381,7 @@ private slots:
             auto field=[&](const char *name){return d->findChild<QLineEdit*>(name);};auto form=[](QLineEdit *f){return qobject_cast<QFormLayout*>(f->parentWidget()->parentWidget()->layout());};auto row=[](QFormLayout *layout,QLineEdit *f){int n=-1;QFormLayout::ItemRole role;layout->getWidgetPosition(f->parentWidget(),&n,&role);return n;};
             auto cal=field("calibAddress"),length=field("calibLength"),fp=field("fingerprintHex"),appLength=field("settingsApplicationLength"),tx=field("downloadTxId"),rx=field("downloadRxId");QVERIFY(cal&&length&&fp&&appLength&&tx&&rx);
             auto left=form(cal),right=form(tx);QVERIFY(left&&right);QCOMPARE(row(left,cal),row(left,appLength)+1);QCOMPARE(row(left,length),row(left,cal)+1);QCOMPARE(row(left,fp),left->rowCount()-1);QCOMPARE(row(right,tx),1);QCOMPARE(row(right,rx),2);
-            QCOMPARE(cal->text().toUInt(nullptr,16),quint32(0x7e000));QCOMPARE(length->text().toUInt(nullptr,16),quint32(0x1000));
+            QCOMPARE(cal->text().toUInt(nullptr,16),quint32(0x7e000));QCOMPARE(length->text().toUInt(nullptr,16),quint32(0x2000));
             const auto screenshot=qEnvironmentVariable("CALIB_UI_SCREENSHOT");if(!screenshot.isEmpty()){QTest::qWait(50);auto content=d->findChild<QScrollArea*>()->widget();content->adjustSize();QCoreApplication::processEvents();QVERIFY(content->grab().save(screenshot));}
             checked=true;d->reject();});page.findChild<QPushButton*>("downloadSettings")->click();QVERIFY(checked);
     }

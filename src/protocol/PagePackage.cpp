@@ -93,35 +93,59 @@ QVector<Candidate> membersIn(const QByteArray &data)
     return found;
 }
 
+bool versionChar(char ch)
+{
+    return (ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9');
+}
+
 bool validate(const QByteArray &data, const Candidate &c, RomMarker &marker, QString &error,
               Inspection *details=nullptr)
 {
     const auto *tag=data.constData()+c.marker;
-    const int decoded=RomMarker_Decode(reinterpret_cast<const quint8 *>(tag),&marker);
+    const auto *raw=reinterpret_cast<const quint8 *>(tag);
+    const auto failure=[&](PackageIssue issue,const QString &why){
+        if(details)details->issue=issue;
+        return reject(error,why);
+    };
+    const int decoded=RomMarker_Decode(raw,&marker);
     if(decoded==ROM_MARKER_FOREIGN_PROJECT){
         const QByteArray actual(tag,ROM_MARKER_PROJECT_BYTES);
         const auto readable=std::all_of(actual.cbegin(),actual.cend(),
             [](char ch){return ch>=0x21 && ch<=0x7e;});
         const auto project=readable?QString::fromLatin1(actual):
             QStringLiteral("0x")+QString::fromLatin1(actual.toHex().toUpper());
-        if(details)details->unexpectedProject=project.toLatin1();
-        return reject(error,QStringLiteral("Project keyword %1, expected %2")
-            .arg(project,QString::fromLatin1(ROM_MARKER_PROJECT_KEYWORD)));
+        const bool known=std::all_of(actual.cbegin(),actual.cend(),versionChar);
+        if(details){
+            details->unexpectedProject=project.toLatin1();
+            // A readable foreign project can coexist with explicitly missing
+            // version fields. Its CRC and compatibility with other metadata
+            // cannot be established by this parser.
+            details->hardwareMissing=known&&!versionChar(tag[16]);
+            details->milestoneMissing=known&&!std::all_of(tag+17,tag+20,versionChar);
+        }
+        return failure(known?PackageIssue::ProjectConflict:PackageIssue::ProjectUnknown,
+            QStringLiteral("Project keyword %1, expected %2")
+                .arg(project,QString::fromLatin1(ROM_MARKER_PROJECT_KEYWORD)));
     }
-    if(decoded!=0)return reject(error,"Invalid CRC32 marker");
+    if(!versionChar(tag[16]))return failure(PackageIssue::HardwareUnknown,"Invalid marker version");
+    if(!std::all_of(tag+17,tag+20,versionChar))
+        return failure(PackageIssue::MilestoneUnknown,"Invalid marker version");
+    if(decoded!=0){
+        const auto issue=RomMarker_Crc32(raw,60u)!=RomMarker_Read32(raw+60u)
+            ?PackageIssue::ConfigChecksum:PackageIssue::TypeUnknown;
+        return failure(issue,"Invalid CRC32 marker");
+    }
     const QByteArray date(reinterpret_cast<const char *>(marker.date),8);
     if(!QDate::fromString(QString::fromLatin1(date),QStringLiteral("yyyyMMdd")).isValid())
         return reject(error,"Invalid marker date");
-    for(int i=0;i<8;++i){
-        const auto ch=marker.version[i];
-        if(i<4 ? !((ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')) : RomMarker_Hex(ch)<0)
-            return reject(error,"Invalid marker version");
+    for(int i=4;i<8;++i){
+        if(RomMarker_Hex(marker.version[i])<0)return reject(error,"Invalid marker version");
     }
     const int prefix=c.kind==ROM_MARKER_DRIVER?DriverPrefix:Page;
     const int begin=c.offset+prefix;
     const int end=c.offset+c.length;
     if(crc32(data.mid(begin,end-begin))!=marker.bodyCrc)
-        return reject(error,"Body CRC32 mismatch");
+        return failure(PackageIssue::BodyChecksum,"Body CRC32 mismatch");
 
     const bool t010App=c.kind==ROM_MARKER_APP && data.mid(c.offset,8)=="T010APP1";
     if(t010App){
@@ -149,7 +173,7 @@ bool validate(const QByteArray &data, const Candidate &c, RomMarker &marker, QSt
         const auto stack=qFromLittleEndian<quint32>(vectors);
         if(stack<=0x1fff9000u || stack>0x20001400u || (stack&7u) ||
            !(qFromLittleEndian<quint32>(vectors+4)&1u))
-            return reject(error,"Invalid T010 App vectors");
+            return failure(PackageIssue::AddressUnknown,"Invalid T010 App vectors");
     }
     if(c.kind==ROM_MARKER_APP || c.kind==ROM_MARKER_BOOT){
         if(c.length%Page)return reject(error,"Invalid ROM member page alignment");
@@ -189,23 +213,20 @@ bool inspect(const FirmwareImage &image, quint32 &kind, QVector<Segment> &member
             return reject(error,"Retired package format");
         const auto found=membersIn(seg.data);
         if(found.isEmpty())return true;
-        if(details)details->memberCount=qMax(int(image.segments.size()),int(result.size()+found.size()));
         for(const auto &candidate:found){
-            if(details)details->failedMember=result.size();
+            if(details)details->type=candidate.kind;
             RomMarker marker{};
-            if(!validate(seg.data,candidate,marker,error,details)){
-                if(details && candidate.kind==ROM_MARKER_APP && seg.data.mid(candidate.offset,8)=="T010APP1")
-                    details->failedAppSlot=quint8(seg.data.at(candidate.offset+87));
-                return false;
-            }
+            if(!validate(seg.data,candidate,marker,error,details))return false;
             if(result.size()>=2 || (!result.isEmpty() &&
                (markers.first().kind!=marker.kind || (marker.kind!=ROM_MARKER_APP && marker.kind!=ROM_MARKER_BOOT))))
                 return true;
             const auto data=seg.data.mid(candidate.offset,candidate.length);
             if(!result.isEmpty()){
                 if(marker.kind==ROM_MARKER_APP &&
-                   (appSlot(result.first().data)!=0 || appSlot(data)!=1))
+                   (appSlot(result.first().data)!=0 || appSlot(data)!=1)){
+                    if(details)details->issue=PackageIssue::AddressConflict;
                     return reject(error,"T010 App A/B slot order is invalid");
+                }
                 if(marker.kind==ROM_MARKER_APP){
                     const auto &first=result.first().data;
                     // Bytes 30..45 are a display value, independent of the tag's hardware code.
@@ -214,7 +235,10 @@ bool inspect(const FirmwareImage &image, quint32 &kind, QVector<Segment> &member
                 }
             }
             const quint64 address=quint64(seg.address)+quint32(candidate.offset);
-            if(!image.binary && address>0xffffffffULL)return reject(error,"HEX address overflow");
+            if(!image.binary && address>0xffffffffULL){
+                if(details)details->issue=PackageIssue::AddressUnknown;
+                return reject(error,"HEX address overflow");
+            }
             result.append({image.binary?0u:quint32(address),data});
             markers.append(marker);
         }
@@ -222,7 +246,7 @@ bool inspect(const FirmwareImage &image, quint32 &kind, QVector<Segment> &member
     if(result.isEmpty())return true;
     kind=markers.first().kind;
     if(details){
-        details->failedMember=-1;
+        details->issue=PackageIssue::None;
         details->markers=markers;
     }
     members=result;

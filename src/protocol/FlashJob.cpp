@@ -104,13 +104,18 @@ bool FlashJob::start(const FirmwareImage &app,const FirmwareImage &driver,const 
     return start(app,driver,bootBundle,FirmwareImage{},error);
 }
 bool FlashJob::start(const FirmwareImage &app,const FirmwareImage &driverFile,const FirmwareImage &bootBundle,const FirmwareImage &calibration,QString &error){
+    return prepare(app,driverFile,bootBundle,calibration,{},error)&&startPrepared(error);
+}
+bool FlashJob::prepare(const FirmwareImage &app,const FirmwareImage &driverFile,const FirmwareImage &bootBundle,
+                       const FirmwareImage &calibration,const QSet<quint32> &singlePackages,QString &error){
+    m_prepared=false;
     FlashProfile valid;
     if(m_running||m_session.busy()||!FlashProfile::fromJson(m_profile.toJson(),valid,error)||!m_key||(app.segments.isEmpty()&&bootBundle.segments.isEmpty()&&calibration.segments.isEmpty())){if(error.isEmpty())error="Job busy or missing image/key provider";return false;}
     FirmwareImage driver=driverFile;
     if(!continuousFile(driverFile.segments,driver.segments,error))return false;
-    bool recognizedPackage=false;
+    bool recognizedPackage=!singlePackages.isEmpty();
     const auto checkPackage=[&](const FirmwareImage &file,quint32 expected){
-        if(file.segments.isEmpty())return true;
+        if(file.segments.isEmpty()||singlePackages.contains(expected))return true;
         quint32 kind=0;
         QVector<Segment> members;
         if(!page::inspect(file,kind,members,error))return false;
@@ -128,16 +133,21 @@ bool FlashJob::start(const FirmwareImage &app,const FirmwareImage &driverFile,co
     QVector<Segment> bootPrimary,appPrimary;
     m_targetPlan={};m_alternateTargetPlan={};
     m_bootAlternate.clear();m_appAlternate.clear();m_bootUsingB=m_appUsingB=false;
-    if(!bootBundle.segments.isEmpty()&&!FirmwareImage::planSlots(bootBundle,m_profile.bootEraseBase,m_profile.bootBBase,m_profile.bootHasB,m_profile.bootEraseLength,bootPrimary,m_bootAlternate,error))return false;
+    if(!bootBundle.segments.isEmpty()&&!FirmwareImage::planSlots(bootBundle,m_profile.bootEraseBase,m_profile.bootBBase,
+        m_profile.bootHasB,m_profile.bootEraseLength,bootPrimary,m_bootAlternate,error,nullptr,
+        singlePackages.contains(ROM_MARKER_BOOT)))return false;
     if(!app.segments.isEmpty()&&!FirmwareImage::planSlots(app,m_profile.applicationEraseBase,
-        m_profile.applicationBBase,m_profile.applicationHasB,m_profile.applicationEraseLength,appPrimary,m_appAlternate,error))return false;
+        m_profile.applicationBBase,m_profile.applicationHasB,m_profile.applicationEraseLength,appPrimary,m_appAlternate,error,
+        nullptr,singlePackages.contains(ROM_MARKER_APP)))return false;
     m_segments=driver.segments;m_driverCount=m_segments.size();m_bootIndex=m_appIndex=m_calibIndex=-1;m_total=0;
     if(!bootPrimary.isEmpty()){
         m_bootIndex=m_segments.size();m_segments+=bootPrimary;
         m_bootUsingB=m_profile.bootHasB&&m_profile.bootBBase!=m_profile.bootEraseBase&&bootPrimary.first().address==m_profile.bootBBase;
     }
     if(!calibration.segments.isEmpty()){
-        QVector<Segment> data,none;if(!FirmwareImage::planSlots(calibration,m_profile.calibBase,0,false,m_profile.calibLength,data,none,error))return false;
+        QVector<Segment> data,none;
+        if(!FirmwareImage::planSlots(calibration,m_profile.calibBase,0,false,m_profile.calibLength,data,none,error,
+                                    nullptr,singlePackages.contains(ROM_MARKER_CAL)))return false;
         m_calibIndex=m_segments.size();m_segments+=data;
     }
     m_isV2=recognizedPackage||m_profile.isS32kV2()||!bootBundle.segments.isEmpty()||t008::looksLikeImage(app)||t008::looksLikeDriver(driver);
@@ -185,7 +195,15 @@ bool FlashJob::start(const FirmwareImage &app,const FirmwareImage &driverFile,co
     if(m_calibIndex>=0)describe("Calib",m_segments[m_calibIndex],m_profile.calibBase,m_profile.calibLength,true);
     if(m_appIndex>=0)describe("App",m_segments[m_appIndex],m_appUsingB?m_profile.applicationBBase:m_profile.applicationEraseBase,m_profile.applicationEraseLength,true);
     for(const auto &part:m_appAlternate)describe("App B",part,m_profile.applicationBBase,m_profile.applicationEraseLength,true);
-    ++m_epoch;m_index=0;m_acked=0;m_ignored=0;m_running=true;m_wireStep.clear();m_wireLabel.clear();m_unresolvedSids.clear();m_versionObservation.clear();
+    m_prepared=true;
+    return true;
+}
+bool FlashJob::startPrepared(QString &error){
+    if(!m_prepared||m_running||m_session.busy()){
+        error="Job busy or missing prepared image";return false;
+    }
+    m_prepared=false;
+    ++m_epoch;m_index=0;m_acked=0;m_ignored=0;m_running=true;m_wireStep.clear();m_wireLabel.clear();m_canResetWait.invalidate();m_unresolvedSids.clear();m_versionObservation.clear();
     if(m_isV2)emit notice("ROM targets follow the configured 34/36/37/security loop, then one programming dependency check. Positive responses are ECU evidence only; no host signature verification is implemented.");
     if(m_profile.isT008()){
         m_wall.start();m_deadline.start(t008::JobDeadlineMs);emit notice("Reset is software reset, not physical POR.");
@@ -397,14 +415,31 @@ void FlashJob::finalSteps(){
         resetAfterTransfers();
     });
 }
+void FlashJob::setCanResetReadiness(std::function<bool()> ready,int recoveryMs){
+    m_canReady=std::move(ready);
+    m_canRecoveryMs=recoveryMs;
+}
 void FlashJob::resetAfterTransfers(){
-    step("reset",QByteArray::fromHex("1101"),QByteArray::fromHex("5101"),[this](const QByteArray &){
+    step("reset",QByteArray::fromHex("1101"),QByteArray::fromHex("5101"),[this](const QByteArray &response){
+        if(m_canReady&&!response.isEmpty())m_canResetWait.start();
         const auto epoch=m_epoch;
-        QTimer::singleShot(m_profile.resetWaitMs,this,[this,epoch]{
-            if(!m_running||epoch!=m_epoch)return;
-            if(m_profile.flow=="legacy")identify();else postSteps(0);
-        });
+        QTimer::singleShot(m_profile.resetWaitMs,Qt::PreciseTimer,this,[this,epoch]{finishResetWait(epoch);});
     });
+}
+void FlashJob::finishResetWait(quint64 epoch){
+    if(!m_running||epoch!=m_epoch||!withinDeadline())return;
+    if(waitingForCanReset()){
+        const bool ready=m_canReady();
+        if(!m_running||epoch!=m_epoch)return;
+        if(!ready){
+            const auto remaining=m_profile.resetWaitMs+m_canRecoveryMs-m_canResetWait.elapsed();
+            if(remaining<=0){stopForLinkFault("CAN controller did not recover after ECU reset");return;}
+            QTimer::singleShot(int(qMin<qint64>(remaining,20)),Qt::PreciseTimer,this,[this,epoch]{finishResetWait(epoch);});
+            return;
+        }
+        m_canResetWait.invalidate();
+    }
+    if(m_profile.flow=="legacy")identify();else postSteps(0);
 }
 void FlashJob::postSteps(int index){
     static const char *ids[]={"post1003","post14","post2800","post8501","post1001"};
@@ -463,5 +498,5 @@ QString FlashJob::stepText(const QString &id) const{
     return id+" ";
 }
 void FlashJob::fail(const QString &error){if(!m_running)return;m_running=false;m_deadline.stop();++m_epoch;m_session.cancel();emit finished(false,error);}
-void FlashJob::cancel(){++m_epoch;m_running=false;m_deadline.stop();m_session.cancel();}
+void FlashJob::cancel(){++m_epoch;m_running=m_prepared=false;m_deadline.stop();m_session.cancel();}
 }

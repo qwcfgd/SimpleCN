@@ -6,7 +6,7 @@
 
 简体中文 · [English](README.en.md) · [GitHub：SimpleCN](https://github.com/qwcfgd/SimpleCN)
 
-![Version](https://img.shields.io/badge/version-1.68-2563eb)
+![Version](https://img.shields.io/badge/version-1.69-2563eb)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-475569)
 ![Qt](https://img.shields.io/badge/Qt-5_%7C_6-41cd52)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-blue)](LICENSE)
@@ -18,6 +18,12 @@
 </div>
 
 实物 LIN 下载在 19,200 bit/s 时固定使用共享的 10 ms 调度时隙，涵盖请求帧头（0x3C）和响应轮询帧头（0x3D）。每个时隙只提交一帧，发送确认、协议等待和主机调度可能延长实际帧头间隔。手动诊断和其他波特率仍使用其诊断调度设置。
+
+## V1.69
+
+- 恢复 T010 通道默认值。CAN 默认使用 715/795，LIN 使用 NAD 5F 和 10 ms 诊断时隙。
+- CAN 在收到 ECU 复位正响应后等待通道就绪，再执行后处理步骤。
+- 下载预检汇总包解析和信息问题。可发送的 App 或 Boot 经确认后可按单包处理。
 
 ## V1.68
 

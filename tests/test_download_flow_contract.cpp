@@ -11,6 +11,7 @@
 #include <QDialogButtonBox>
 #include <QTemporaryDir>
 #include "infrastructure/ChannelWorker.h"
+#include "infrastructure/DownloadProduct.h"
 #include "protocol/FlashJob.h"
 #include "views/ChannelPage.h"
 #include "TestEventWait.h"
@@ -69,6 +70,90 @@ private slots:
         s.calibAddress="00000000";QCOMPARE(inferred(),QString("app"));
         s.calibAddress=s.applicationAddress;QCOMPARE(inferred(),QString());
         s.applicationAddress="00000234";s.calibAddress="00000000";QCOMPARE(inferred(),QString());
+    }
+    void packageIssuesGroupKnownValuesWithoutFalseFailures(){
+        host::DownloadProduct product{ROM_MARKER_HARDWARE_CODE};
+        host::DownloadIssues issues;
+        QByteArray driverStage;
+        PackageIssue issue;
+        auto check=[&](QByteArray bytes,quint32 role){
+            FirmwareImage image;image.binary=true;image.segments.append({0,bytes});
+            return product.check(image,"package.bin",role,driverStage,issues,issue);
+        };
+        auto driver=marker_fixture::driver();
+        driver.replace(0,8,"TST02000");
+        driver[16]=char(0xff);
+        QVERIFY(!check(driver,ROM_MARKER_DRIVER));
+        QCOMPARE(issue,PackageIssue::ProjectConflict);
+        auto calib=marker_fixture::calib();
+        calib.replace(int(ROM_MARKER_APP_OFFSET),8,"TST02000");
+        QVERIFY(!check(calib,ROM_MARKER_CAL));
+        QVERIFY(!check(calib,ROM_MARKER_CAL)); // Duplicate values and roles occur in bundles.
+        QVERIFY(check(marker_fixture::app(),ROM_MARKER_APP));
+        auto boot=marker_fixture::boot();
+        boot[int(ROM_MARKER_APP_OFFSET)+16]=char(0xff);
+        QVERIFY(!check(boot,ROM_MARKER_BOOT));
+        QCOMPARE(issue,PackageIssue::HardwareUnknown);
+        QVERIFY(driverStage.isEmpty());
+        issues.add(PackageIssue::AddressUnknown,"driver.bin",ROM_MARKER_DRIVER);
+        issues.add(PackageIssue::AddressConflict,"app.bin",ROM_MARKER_APP);
+        QCOMPARE(issues.text(),QStringLiteral("地址冲突：App；无法识别地址：FlashDriver\n"
+            "项目号冲突：App(%1)-FlashDriver,Calib(TST02000)；无法识别硬件版本：FlashDriver,Boot")
+            .arg(QString::fromLatin1(ROM_MARKER_PROJECT_KEYWORD)));
+        QVERIFY(issues.hasInformationIssue());
+    }
+    void warningWaitsForCurrentConfirmation_data(){
+        QTest::addColumn<bool>("accept");
+        QTest::newRow("cancel")<<false;
+        QTest::newRow("accept")<<true;
+    }
+    void warningWaitsForCurrentConfirmation(){
+        QFETCH(bool,accept);
+        QTemporaryDir files;
+        QVERIFY(files.isValid());
+        auto boot=marker_fixture::boot();
+        const int crcByte=int(ROM_MARKER_APP_OFFSET)+60;
+        boot[crcByte]=char(boot.at(crcByte)^1);
+        const auto write=[&](const QString &name,const QByteArray &bytes){
+            QFile output(files.filePath(name));
+            return output.open(QIODevice::WriteOnly)&&output.write(bytes)==bytes.size();
+        };
+        QVERIFY(write("driver.bin",marker_fixture::driver()));
+        QVERIFY(write("opaque.bin",QByteArray(4096,'X')));
+        QVERIFY(write("boot.bin",boot));
+        auto settings=host::ChannelSettings::defaults(communication::Bus::Can);
+        settings.hardwareKey="panel-test";settings.handle=0x51;
+        settings.downloadFiles={
+            QJsonObject{{"role","driver"},{"path",files.filePath("driver.bin")}},
+            QJsonObject{{"role","app"},{"path",files.filePath("opaque.bin")}},
+            QJsonObject{{"role","boot"},{"path",files.filePath("boot.bin")}}
+        };
+        auto wire=std::make_shared<PanelCanState>();
+        host::ChannelWorker worker(settings,[wire]{return std::make_unique<PanelCan>(wire);});
+        QSignalSpy warning(&worker,&host::ChannelWorker::downloadPreflightConfirmation);
+        QSignalSpy failed(&worker,&host::ChannelWorker::downloadPreflightFailed);
+        QSignalSpy task(&worker,&host::ChannelWorker::taskChanged);
+        worker.initialize();worker.connectChannel(settings);worker.startPreview(settings);
+        QCOMPARE(failed.count(),0);
+        QCOMPARE(warning.count(),1);
+        const auto token=warning.first()[0].toULongLong();
+        const auto text=warning.first()[1].toString();
+        QCOMPARE(text,QStringLiteral("无法识别下载包类型：opaque.bin\n配置校验失败：Boot\n\n"
+                                    "App以单包解析；Boot以单包解析；信息不匹配，依然下载？"));
+        QVERIFY(wire->sent.isEmpty());
+        worker.confirmDownloadPreflight(token+1,true);
+        QVERIFY(wire->sent.isEmpty());
+        worker.confirmDownloadPreflight(token,accept);
+        if(accept){
+            QTRY_VERIFY_WITH_TIMEOUT(!wire->sent.isEmpty(),500);
+            QCOMPARE(warning.count(),1);
+            QCOMPARE(failed.count(),0);
+        }else{
+            QVERIFY(wire->sent.isEmpty());
+            QVERIFY(!task.isEmpty());
+            QCOMPARE(task.last()[0].value<host::TaskState>(),host::TaskState::Cancelled);
+        }
+        worker.cancelTask();
     }
     void fileListCommitDerivesPathsAndRejectsAtomically(){
         auto s=host::ChannelSettings::defaults(communication::Bus::Can);s.simulation=true;host::ChannelViewModel vm(s);QString error;

@@ -29,6 +29,7 @@ public slots:
     void disconnectChannel();
     void refresh();
     void startPreview(host::ChannelSettings);
+    void confirmDownloadPreflight(quint64 token,bool accepted);
     void cancelTask();
     void startHeaderScan();
     void sendDiagnostic(host::ChannelSettings,host::diag::Request,bool manualStart=true);
@@ -50,6 +51,7 @@ signals:
     void logMessage(QString);
     void taskChanged(host::TaskState,int,QString);
     void downloadPreflightFailed(QString);
+    void downloadPreflightConfirmation(quint64,QString);
     void scanChanged(bool,QString);
     void commandFinished();
     void diagnosticFinished(bool,QByteArray,QString);
@@ -66,14 +68,16 @@ private:
     void stopReceiveNotifier();
     bool apply(const ChannelSettings &);
     void receive();
-    bool handleCanState(CanBusState,const QString&);
+    bool waitingForCanReset() const;
+    bool handleCanState(CanBusState,const QString&,bool resetWarning=false);
     void withCanStartPermission(bool manualStart,std::function<void()> start,
                                 std::function<void(const QString&)> reject);
     void beginSignalRun(const signal::TxPlan &);
     void beginManualDiagnostic(ChannelSettings,diag::Request);
     void beginPreviewRound();
-    void failPreview(const QString &);
+    void failPreview(const QString &reason,const QString &statusDetail={});
     void beginDownload();
+    void beginPreparedDownload();
     void completeRound(const QString &result);
     void clearProtocol();
     bool createProtocol(const boot::FlashProfile &,QString &error,bool manual);
@@ -113,6 +117,8 @@ private:
     quint64 m_wakeEarliestHeaderUs=0;
     LinWakeResult m_wakeRequest=LinWakeResult::Unsupported;
     std::function<void()> m_afterWake;
+    quint64 m_preflightToken=0;
+    QByteArray m_pendingImages,m_confirmedImages;
     QByteArray m_firstLinWrite;
     QString m_firstLinStep;
     bool m_canDownloadReception=false;

@@ -6,7 +6,7 @@
 
 [简体中文](README.md) · English · [GitHub: SimpleCN](https://github.com/qwcfgd/SimpleCN)
 
-![Version](https://img.shields.io/badge/version-1.68-2563eb)
+![Version](https://img.shields.io/badge/version-1.69-2563eb)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-475569)
 ![Qt](https://img.shields.io/badge/Qt-5_%7C_6-41cd52)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-blue)](LICENSE)
@@ -18,6 +18,12 @@ Developed with assistance from OpenAI Codex.
 </div>
 
 Physical LIN downloads at 19,200 bit/s use a fixed 10 ms slot shared by request headers (0x3C) and response polling headers (0x3D). Each slot submits one frame. Transmit confirmation, protocol waits, and host scheduling can extend the observed interval. Manual diagnostics and other baud rates still use their diagnostic scheduling settings.
+
+## V1.69
+
+- Restores the T010 channel defaults. CAN defaults to 715/795. LIN uses NAD 5F and a 10 ms diagnostic slot.
+- After receiving a positive ECU reset response, CAN waits for the controller to be ready before starting post-reset requests.
+- Download preflight groups package and metadata issues. A readable App or Boot image can be sent as a single package after confirmation.
 
 ## V1.68
 

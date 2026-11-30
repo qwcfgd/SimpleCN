@@ -1,12 +1,15 @@
 #include "DownloadProduct.h"
-#include "protocol/PagePackage.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <algorithm>
 #include <QJsonDocument>
 #include <QJsonObject>
 
 namespace host {
+namespace {
+using boot::PackageIssue;
 QString downloadCheckDetail(const QString &path, const QString &role, const QString &slot,
                             const QString &field, const QString &actual, const QString &expected)
 {
@@ -22,7 +25,106 @@ QString downloadRoleName(quint32 role)
     case ROM_MARKER_APP:return QStringLiteral("App");
     case ROM_MARKER_CAL:return QStringLiteral("Calib");
     }
-    return QStringLiteral("未知");
+    return {};
+}
+
+QString issueLabel(PackageIssue issue)
+{
+    switch(issue){
+    case PackageIssue::AddressConflict:return QStringLiteral("地址冲突");
+    case PackageIssue::AddressUnknown:return QStringLiteral("无法识别地址");
+    case PackageIssue::BodyChecksum:return QStringLiteral("原文校验失败");
+    case PackageIssue::ConfigChecksum:return QStringLiteral("配置校验失败");
+    case PackageIssue::ProjectConflict:return QStringLiteral("项目号冲突");
+    case PackageIssue::ProjectUnknown:return QStringLiteral("无法识别项目号");
+    case PackageIssue::HardwareConflict:return QStringLiteral("硬件版本冲突");
+    case PackageIssue::HardwareUnknown:return QStringLiteral("无法识别硬件版本");
+    case PackageIssue::MilestoneConflict:return QStringLiteral("里程碑版本冲突");
+    case PackageIssue::MilestoneUnknown:return QStringLiteral("无法识别里程碑版本");
+    case PackageIssue::TypeUnknown:return QStringLiteral("无法识别下载包类型");
+    default:return {};
+    }
+}
+
+QStringList orderedNames(QStringList names)
+{
+    static const QStringList roles={"App","FlashDriver","Calib","Boot"};
+    const auto rank=[](const QString &name){
+        const auto index=roles.indexOf(name);
+        return index<0?roles.size():index;
+    };
+    std::sort(names.begin(),names.end(),[&](const QString &left,const QString &right){
+        const auto l=rank(left),r=rank(right);
+        return l==r?left<right:l<r;
+    });
+    names.removeDuplicates();
+    return names;
+}
+}
+
+void DownloadIssues::add(PackageIssue issue,const QString &path,quint32 type)
+{
+    const auto role=downloadRoleName(type);
+    m_entries[issue].append(role.isEmpty()?QFileInfo(path).fileName():role);
+}
+
+void DownloadIssues::addReadError(const QString &path,const QString &error)
+{
+    m_readErrors.append(QStringLiteral("无法读取下载文件：%1 · %2").arg(QFileInfo(path).fileName(),error));
+}
+
+void DownloadIssues::observe(PackageIssue issue,quint32 type,const QByteArray &actual,bool conflict)
+{
+    m_values[issue][actual].append(downloadRoleName(type));
+    if(conflict&&!m_entries.contains(issue))m_entries.insert(issue,{});
+}
+
+void DownloadIssues::inspect(const boot::page::Inspection &details,const QString &path)
+{
+    if(details.issue==PackageIssue::ProjectConflict)
+        observe(PackageIssue::ProjectConflict,details.type,details.unexpectedProject,true);
+    else if(details.issue!=PackageIssue::None)
+        add(details.issue,path,details.issue==PackageIssue::TypeUnknown?0:details.type);
+    if(details.hardwareMissing)add(PackageIssue::HardwareUnknown,path,details.type);
+    if(details.milestoneMissing)add(PackageIssue::MilestoneUnknown,path,details.type);
+    for(const auto &marker:details.markers){
+        const QByteArray project(reinterpret_cast<const char *>(marker.project),ROM_MARKER_PROJECT_BYTES);
+        observe(PackageIssue::ProjectConflict,marker.kind,project,false);
+    }
+}
+
+bool DownloadIssues::isInformationIssue(PackageIssue issue)
+{
+    return issue>=PackageIssue::BodyChecksum&&issue<=PackageIssue::MilestoneUnknown;
+}
+
+bool DownloadIssues::hasInformationIssue() const
+{
+    for(auto it=m_entries.cbegin();it!=m_entries.cend();++it)
+        if(isInformationIssue(it.key()))return true;
+    return false;
+}
+
+QString DownloadIssues::text() const
+{
+    QStringList package,information,lines;
+    for(auto issue=m_entries.cbegin();issue!=m_entries.cend();++issue){
+        const auto label=issueLabel(issue.key());
+        if(label.isEmpty())continue;
+        QStringList groups;
+        const auto values=m_values.value(issue.key());
+        for(auto value=values.cbegin();value!=values.cend();++value){
+            groups.append(QStringLiteral("%1(%2)").arg(orderedNames(value.value()).join(','),
+                                                        QString::fromLatin1(value.key())));
+        }
+        auto &row=isInformationIssue(issue.key())?information:package;
+        row.append(label+QStringLiteral("：")+
+                   (groups.isEmpty()?orderedNames(issue.value()).join(','):groups.join('-')));
+    }
+    if(!package.isEmpty())lines.append(package.join(QStringLiteral("；")));
+    if(!information.isEmpty())lines.append(information.join(QStringLiteral("；")));
+    lines+=orderedNames(m_readErrors);
+    return lines.join('\n');
 }
 
 bool DownloadProduct::load(DownloadProduct &product, QString &error)
@@ -60,54 +162,36 @@ bool DownloadProduct::load(DownloadProduct &product, QString &error)
     const auto officialHardware=QString::fromLatin1(ROM_MARKER_HARDWARE_CODE);
     if(hardwareText!=officialHardware)
         return fail(QStringLiteral("hardwareCode"),shown(hardware),officialHardware);
-    product={projectText.toLatin1(),hardwareText.toLatin1()};
+    product={hardwareText.toLatin1()};
     error.clear();
     return true;
 }
 
-bool DownloadProduct::check(const boot::FirmwareImage &image, const QString &path, quint32 role,
-                            QByteArray &driverStage, QString &error) const
+bool DownloadProduct::check(const boot::FirmwareImage &image,const QString &path,quint32 role,
+                            QByteArray &driverStage,DownloadIssues &issues,PackageIssue &issue) const
 {
-    const auto slotName=[](int member,int count){
-        if(member<0)return QStringLiteral("未识别");
-        if(count==2)return member==0?QStringLiteral("A"):QStringLiteral("B");
-        return QStringLiteral("单件");
-    };
-    const auto fail=[&](const QString &slot,const QString &field,const QString &actual,const QString &expected){
-        error=downloadCheckDetail(path,downloadRoleName(role),slot,field,actual,expected);
-        return false;
-    };
     quint32 kind=0;
     QVector<boot::Segment> members;
     boot::page::Inspection details;
-    QString parseError;
-    if(!boot::page::inspect(image,kind,members,parseError,&details)){
-        const auto slot=details.failedAppSlot==1?QStringLiteral("B"):
-            slotName(details.failedMember,details.memberCount);
-        if(!details.unexpectedProject.isEmpty())
-            return fail(slot,QStringLiteral("项目关键字"),QString::fromLatin1(details.unexpectedProject),
-                        QString::fromLatin1(projectKeyword));
-        return fail(slot,QStringLiteral("标签"),parseError,QStringLiteral("有效的 64 字节 CRC32 标签及正文 CRC32"));
+    QString error;
+    const bool parsed=boot::page::inspect(image,kind,members,error,&details);
+    issues.inspect(details,path);
+    issue=details.issue;
+    if(!parsed||!kind||details.markers.isEmpty())return false;
+    if(kind!=role){
+        issue=PackageIssue::TypeUnknown;
+        issues.add(issue,path,kind);
+        return false;
     }
-    if(!kind || details.markers.isEmpty())
-        return fail(QStringLiteral("未识别"),QStringLiteral("标签"),QStringLiteral("未读到有效标签"),
-                    QStringLiteral("每个成员均有有效的 64 字节 CRC32 标签"));
-    if(kind!=role)
-        return fail(slotName(0,members.size()),QStringLiteral("包角色"),downloadRoleName(kind),downloadRoleName(role));
 
-    for(int index=0;index<details.markers.size();++index){
-        const auto &marker=details.markers.at(index);
-        const auto slot=role==ROM_MARKER_APP && boot::page::appSlot(members.at(index).data)==1
-            ?QStringLiteral("B"):slotName(index,members.size());
+    for(const auto &marker:details.markers){
         const QByteArray hardware(reinterpret_cast<const char *>(marker.version),1);
         const QByteArray stage(reinterpret_cast<const char *>(marker.version+1),3);
-        if(hardware!=hardwareCode)
-            return fail(slot,QStringLiteral("硬件代号"),QString::fromLatin1(hardware),QString::fromLatin1(hardwareCode));
-        if(role==ROM_MARKER_DRIVER)driverStage=stage;
-        else if(stage!=driverStage)
-            return fail(slot,QStringLiteral("软件阶段"),QString::fromLatin1(stage),
-                        driverStage.isEmpty()?QStringLiteral("有效的 FlashDriver 软件阶段"):
-                        QString::fromLatin1(driverStage)+QStringLiteral("（FlashDriver）"));
+        const bool hardwareConflict=hardware!=hardwareCode;
+        issues.observe(PackageIssue::HardwareConflict,kind,hardware,hardwareConflict);
+        if(kind==ROM_MARKER_DRIVER)driverStage=stage;
+        const bool stageConflict=!driverStage.isEmpty()&&stage!=driverStage;
+        issues.observe(PackageIssue::MilestoneConflict,kind,stage,stageConflict);
     }
     return true;
 }

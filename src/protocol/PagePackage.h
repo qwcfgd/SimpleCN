@@ -5,9 +5,9 @@ namespace boot::page {
 struct Inspection {
     QVector<RomMarker> markers;
     QByteArray unexpectedProject;
-    int failedAppSlot=-1;
-    int failedMember=-1;
-    int memberCount=0;
+    PackageIssue issue=PackageIssue::TypeUnknown;
+    quint32 type=0;
+    bool hardwareMissing=false,milestoneMissing=false;
 };
 // Returns an empty member list for an unrecognized layout. A recognized
 // package must pass both CRC32 checks before its members may be used.

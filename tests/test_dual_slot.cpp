@@ -68,13 +68,13 @@ class DualSlotTest final:public QObject {
         record(1,0,{});return result;
     }
 private slots:
-    void fresh80DefaultsAndLegacyJson(){
+    void freshT010DefaultsAndLegacyJson(){
         const auto fresh=host::ChannelSettings::defaults(communication::Bus::Can);
-        QCOMPARE(fresh.flashAddress,QString("20001400"));QCOMPARE(fresh.applicationAddress,QString("0001A000"));QCOMPARE(fresh.applicationLength,QString("0004D000"));
-        QCOMPARE(fresh.bootAddress,QString("00005000"));QCOMPARE(fresh.bootBAddress,QString("00068000"));QCOMPARE(fresh.bootEraseLength,QString("00014000"));QVERIFY(fresh.applicationBAddress.isEmpty());
+        QCOMPARE(fresh.flashAddress,QString("20001400"));QCOMPARE(fresh.applicationAddress,QString("00018000"));QCOMPARE(fresh.applicationLength,QString("00032000"));
+        QCOMPARE(fresh.bootAddress,QString("00005000"));QCOMPARE(fresh.bootBAddress,QString("00068000"));QCOMPARE(fresh.bootEraseLength,QString("00014000"));QCOMPARE(fresh.applicationBAddress,QString("0004B000"));
         QString error;host::ChannelSettings old;
         QVERIFY(host::ChannelSettings::fromJson({{"bus","CAN"}},old,error));
-        QCOMPARE(old.applicationAddress,QString("00020000"));QCOMPARE(old.applicationLength,QString("00057000"));QCOMPARE(old.bootBAddress,QString("0006D000"));QCOMPARE(old.bootEraseLength,QString("0000F000"));
+        QCOMPARE(old.applicationAddress,QString("00020000"));QCOMPARE(old.applicationLength,QString("00057000"));QCOMPARE(old.bootBAddress,QString("0006D000"));QCOMPARE(old.bootEraseLength,QString("0000F000"));QVERIFY(old.applicationBAddress.isEmpty());
         auto saved=fresh.toJson();saved["applicationAddress"]="00015000";saved["applicationLength"]="00033000";saved["applicationBAddress"]="00049000";saved["bootEraseLength"]="0000F000";saved["bootBAddress"]="0006D000";
         host::ChannelSettings restored;QVERIFY(host::ChannelSettings::fromJson(saved,restored,error));QCOMPARE(restored.toJson(),saved);
     }

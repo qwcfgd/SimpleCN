@@ -62,6 +62,9 @@ public:
     bool start(const FirmwareImage &application,const FirmwareImage &driver,QString &error);
     bool start(const FirmwareImage &application,const FirmwareImage &driver,const FirmwareImage &bootBundle,QString &error);
     bool start(const FirmwareImage &application,const FirmwareImage &driver,const FirmwareImage &bootBundle,const FirmwareImage &calibration,QString &error);
+    bool prepare(const FirmwareImage &application,const FirmwareImage &driver,const FirmwareImage &bootBundle,
+                 const FirmwareImage &calibration,const QSet<quint32> &singlePackages,QString &error);
+    bool startPrepared(QString &error);
     void cancel();
     void confirmRequestStart(const QString &id);
     void stopForLinkFault(const QString &detail);
@@ -69,6 +72,8 @@ public:
     bool stopsOnWireError() const{return ownsWireStep() && m_profile.checksErrorFrame(m_wireStep);}
     bool ownsWireStep() const{return m_running && !m_wireStep.isEmpty();}
     bool running() const{return m_running;}
+    bool waitingForCanReset() const{return m_running&&m_canResetWait.isValid();}
+    void setCanResetReadiness(std::function<bool()> ready,int recoveryMs);
 signals:
     void progress(int,QString);
     void finished(bool,QString);
@@ -95,6 +100,7 @@ private:
     void verify();
     void finalSteps();
     void resetAfterTransfers();
+    void finishResetWait(quint64 epoch);
     void fail(const QString &);
     void report(const QString &);
     QString stepText(const QString &) const;
@@ -105,8 +111,11 @@ private:
     QVector<Segment> m_bootAlternate,m_appAlternate;
     bool m_bootUsingB=false,m_appUsingB=false;
     quint8 m_sequence=1;quint64 m_epoch=0;qint64 m_total=0,m_acked=0;bool m_running=false;
-    int m_ignored=0,m_transferPacket=0;bool m_isV2=false;
+    int m_ignored=0,m_transferPacket=0;bool m_isV2=false,m_prepared=false;
     QString m_wireStep,m_wireLabel;
+    std::function<bool()> m_canReady;
+    int m_canRecoveryMs=0;
+    QElapsedTimer m_canResetWait;
     QSet<quint8> m_unresolvedSids;
     t008::Plan m_targetPlan,m_alternateTargetPlan;QTimer m_deadline;QElapsedTimer m_wall;QString m_versionObservation;
 };

@@ -115,7 +115,7 @@ private slots:
         variant.communication["CAN.P2Client"]={"P2","0.05","s","ECU"};variant.communication["LIN.P2Client"]={"P2","200","ms","ECU"};
         auto can=settings(communication::Bus::Can),lin=settings(communication::Bus::Lin);QString error;
         QVERIFY2(applyCddCommunication(variant,can,error),qPrintable(error));QCOMPARE(can.requestId,QString("715"));QCOMPARE(can.p2Ms,50);
-        QVERIFY(applyCddCommunication(variant,lin,error));QCOMPARE(lin.p2Ms,200);QCOMPARE(lin.requestId,QString("7E0"));
+        QVERIFY(applyCddCommunication(variant,lin,error));QCOMPARE(lin.p2Ms,200);QCOMPARE(lin.requestId,QString("715"));
         variant.communication["CAN.P2Client"].value="invalid";auto original=can.toJson();QVERIFY(!applyCddCommunication(variant,can,error));QCOMPARE(can.toJson(),original);
         ChannelViewModel vm(settings(communication::Bus::Can));ChannelPage page(&vm);
         configure(page,[&](QDialog *dialog){auto path=dialog->findChild<QLineEdit*>("cddPath");path->setText(QDir::current().relativeFilePath(fixture()));QTest::keyClick(path,Qt::Key_Return);

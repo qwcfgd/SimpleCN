@@ -1082,7 +1082,7 @@
   " 已存在。原文件及类型保持不变，请先处理冲突文件。": " already exists. The original file and type are unchanged. Resolve the conflict first.",
   " 已有文件，未替换或删除任何已选内容。请先修改/删除冲突项后重新添加。": " already has a file. No selected content was replaced or removed. Resolve the conflict before adding again.",
   "当前任务繁忙，原下载列表保持不变": "Task is busy; the original download list is unchanged",
-  "无法自动识别文件类型": "File type could not be identified",
+  "导入文件解析失败": "Import file parsing failed",
   "下载前核对失败": "Download compatibility check failed",
   "无法读取下载文件": "Download file could not be read",
   "选择下载文件": "Choose download files",

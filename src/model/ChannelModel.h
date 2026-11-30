@@ -16,6 +16,7 @@ signals:
     void disconnectionRequested();
     void refreshRequested();
     void previewRequested(host::ChannelSettings);
+    void preflightDecisionRequested(quint64,bool);
     void cancelRequested();
     void scanRequested();
     void diagnosticRequested(host::ChannelSettings,host::diag::Request,bool manualStart=true);
@@ -40,6 +41,7 @@ signals:
     void logMessage(QString);
     void taskChanged(host::TaskState,int,QString);
     void downloadPreflightFailed(QString);
+    void downloadPreflightConfirmation(quint64,QString);
     void scanChanged(bool,QString);
     void commandFinished();
 private: QThread m_thread;ChannelWorker *m_worker;

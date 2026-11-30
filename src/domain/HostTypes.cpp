@@ -20,7 +20,11 @@ bool effectiveDownloadFiles(const QJsonArray &files,QJsonArray &result,QString *
 ChannelSettings::ChannelSettings(){boot::FlashProfile p;QString error;if(boot::FlashProfile::fromJson(downloadProfile,p,error))downloadProfile=p.toJson();}
 ChannelSettings ChannelSettings::defaults(communication::Bus bus) {
     ChannelSettings s;s.bus=bus;
-    if(bus==communication::Bus::Lin){s.softwareId=ChannelPageInitialValues::linName;s.profileId=ChannelPageInitialValues::linProfile;s.bitrate=ChannelPageInitialValues::linBitrate;}
+    if(bus==communication::Bus::Lin){
+        s.softwareId=ChannelPageInitialValues::linName;s.profileId=ChannelPageInitialValues::linProfile;
+        s.bitrate=ChannelPageInitialValues::linBitrate;s.nad=ChannelPageInitialValues::linNad;
+        s.linSlotMs=ChannelPageInitialValues::linDiagnosticSlotMs;
+    }
     return s;
 }
 static bool hex(const QString &text,quint32 maximum,quint32 &number) {
@@ -137,6 +141,7 @@ bool ChannelSettings::fromJson(const QJsonObject &o,ChannelSettings &result,QStr
                 ?s.downloadProfile.value("feedbackChecks"):defaults["negativeResponseChecks"];
         if(!s.downloadProfile.contains("errorFrameChecks"))s.downloadProfile["errorFrameChecks"]=defaults["errorFrameChecks"];
         if(!s.downloadProfile.contains("timeoutChecks"))s.downloadProfile["timeoutChecks"]=defaults["timeoutChecks"];
+        if(!s.downloadProfile.contains("resetWaitMs"))s.downloadProfile["resetWaitMs"]=defaults["resetWaitMs"];
         s.downloadProfile.remove("feedbackChecks");
     }
     s.hardwareKey=text("hardwareKey",s.hardwareKey);s.handle=quint32(o.value("handle").toInt(int(s.handle)));
@@ -159,8 +164,8 @@ bool ChannelSettings::fromJson(const QJsonObject &o,ChannelSettings &result,QStr
     s.applicationLength=text("applicationLength",QStringLiteral("00057000"));s.applicationNote=text("applicationNote",{});
     s.bootAddress=text("bootAddress",s.bootAddress);s.bootEraseLength=text("bootEraseLength",QStringLiteral("0000F000"));
     for(const auto key:{"bootBAddress","applicationBAddress","calibAddress","calibLength"})if(o.contains(key)&&!o.value(key).isString()){error=QString::fromLatin1(key)+": must be a hexadecimal string";return false;}
-    s.calibAddress=text("calibAddress",s.calibAddress);s.calibLength=text("calibLength",s.calibLength);
-    s.bootBAddress=text("bootBAddress",QStringLiteral("0006D000"));s.applicationBAddress=text("applicationBAddress",s.applicationBAddress);
+    s.calibAddress=text("calibAddress",s.calibAddress);s.calibLength=text("calibLength",QStringLiteral("00001000"));
+    s.bootBAddress=text("bootBAddress",QStringLiteral("0006D000"));s.applicationBAddress=text("applicationBAddress",{});
     s.flashRequired=o.value("flashRequired").toBool(s.flashRequired);
     s.rxdEnabled=o.value("rxdEnabled").toBool(s.rxdEnabled);
     s.repeatDownloadEnabled=o.value("repeatDownloadEnabled").toBool(s.repeatDownloadEnabled);
