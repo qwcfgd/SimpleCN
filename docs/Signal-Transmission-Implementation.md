@@ -129,11 +129,11 @@ Qt 5/6 的解析及 payload 报告完全一致。两套 Release 重新编译成�
 复现：
 
 ```powershell
-cmake --build --preset release-qt6
-ctest --preset release-qt6 -R "^signal_" --output-on-failure
+cmake --build --preset qt6
+ctest --preset qt6 -R "^signal_" --output-on-failure
 ```
 
-Qt 5 改用 `release-qt5`。测试默认从原工程 `testsrc` 读取，可用 `HOST_SIGNAL_SAMPLE_DIR` 指定其他样本目录；未提供原件时仅跳过这两个本地样本用例。各构建目录的 `tests/testsrc-dbc.json`、`tests/testsrc-ldf.json` 保存原生探针报告，`tests/artifacts/testsrc-*.png` 保存页面及配置窗口截图，`testsrc-tests.log` 保存本轮回归结果。
+Qt 5 改用 `qt5`。测试默认从原工程 `testsrc` 读取，可用 `HOST_SIGNAL_SAMPLE_DIR` 指定其他样本目录；未提供原件时仅跳过这两个本地样本用例。各构建目录的 `tests/testsrc-dbc.json`、`tests/testsrc-ldf.json` 保存原生探针报告，`tests/artifacts/testsrc-*.png` 保存页面及配置窗口截图，`testsrc-tests.log` 保存本轮回归结果。
 
 ### DBC 节点发送列表
 
