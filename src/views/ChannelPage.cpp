@@ -55,6 +55,35 @@
 #include <QtMath>
 #include "protocol/FlashJob.h"
 namespace host {
+namespace {
+class SignalScrollArea final : public QScrollArea {
+public:
+    explicit SignalScrollArea(SignalTransmitPage *page){
+        setObjectName("signalScrollArea");
+        setFrameShape(QFrame::NoFrame);
+        setFocusPolicy(Qt::NoFocus);
+        setWidget(page);
+    }
+    QSize minimumSizeHint() const override {
+        return widget()?widget()->minimumSizeHint():QScrollArea::minimumSizeHint();
+    }
+protected:
+    void resizeEvent(QResizeEvent *event) override {
+        QScrollArea::resizeEvent(event);
+        fitPage();
+    }
+    bool event(QEvent *event) override {
+        const bool handled=QScrollArea::event(event);
+        if(event->type()==QEvent::LayoutRequest)fitPage();
+        return handled;
+    }
+private:
+    void fitPage(){
+        // Use the same minimum as the standalone tab. Scroll only when its controls no longer fit.
+        if(auto *page=widget())page->resize(viewport()->size().expandedTo(page->minimumSizeHint()));
+    }
+};
+}
 static QLabel *label(const QString &text,QWidget *parent=nullptr){auto w=new QLabel(text,parent);w->setTextFormat(Qt::PlainText);return w;}
 static QFrame *card(const QString &title,QVBoxLayout *&layout) {
     auto frame=new QFrame;frame->setProperty("card",true);
@@ -69,12 +98,12 @@ ChannelPage::ChannelPage(ChannelViewModel *vm,QWidget *parent):QWidget(parent),m
     setObjectName(vm->settings().bus==communication::Bus::Lin?"linPage":"canPage");
     build();loadSettings();render();
     connect(vm,&ChannelViewModel::changed,this,&ChannelPage::render);
-    connect(vm,&ChannelViewModel::packageConfirmationRequested,this,[this](quint64 id,const QString &details){
-        QMessageBox dialog(QMessageBox::Question,QString::fromUtf8("确认下载镜像"),details,QMessageBox::Yes|QMessageBox::No,this);
-        dialog.setObjectName("packageConfirmation");dialog.setTextFormat(Qt::PlainText);dialog.setDefaultButton(QMessageBox::No);
-        m_vm->confirmPackage(id,dialog.exec()==QMessageBox::Yes);
+    connect(vm,&ChannelViewModel::downloadPreflightFailed,this,[this](const QString &detail){
+        QMessageBox dialog(QMessageBox::Warning,Language::text(QStringLiteral("下载前核对失败")),
+                           detail,QMessageBox::Ok,this);
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.exec();
     });
-
     connect(vm,&ChannelViewModel::settingsChanged,this,[this](){if(!m_applying)loadSettings();});
     connect(vm,&ChannelViewModel::logAdded,m_log,[this](const QString &line){m_log->appendPlainText(Language::text(line));});
     connect(&Language::instance(),&Language::changed,this,[this]{const int scroll=m_log->verticalScrollBar()->value();const bool follow=scroll==m_log->verticalScrollBar()->maximum();QStringList lines;for(const auto &line:m_vm->logs())lines.append(Language::text(line));m_log->setPlainText(lines.join('\n'));m_log->verticalScrollBar()->setValue(follow?m_log->verticalScrollBar()->maximum():scroll);});
@@ -153,7 +182,8 @@ void ChannelPage::build() {
     auto diagnosticScroll=new QScrollArea;diagnosticScroll->setObjectName("udsScrollArea");diagnosticScroll->setWidgetResizable(true);
     diagnosticScroll->setFrameShape(QFrame::NoFrame);diagnosticScroll->setWidget(new UdsDiagnosticPage(m_vm));
     tasks->addTab(diagnosticScroll,"UDS 诊断");
-    tasks->addTab(new SignalTransmitPage(m_vm->signalTransmission()),"信号发送");m_regions->addWidget(tasks);
+    auto *signalScroll=new SignalScrollArea(new SignalTransmitPage(m_vm->signalTransmission()));
+    tasks->addTab(signalScroll,"信号发送");m_regions->addWidget(tasks);
 
     auto outputs=new QSplitter(Qt::Horizontal);m_outputs=outputs;outputs->setObjectName("outputSplit");outputs->setChildrenCollapsible(false);outputs->setMinimumHeight(150);
     QVBoxLayout *frameLayout,*logLayout;auto frameCard=card("报文监视",frameLayout);auto logCard=card("运行日志",logLayout);
@@ -338,7 +368,9 @@ void ChannelPage::updateRegionSizes(){
     const bool uds=m_tasks->currentIndex()==1;
     m_outputs->setMinimumHeight(uds?qMax(150,qCeil(window()->height()*0.30)):150);
     const int total=qMax(1,m_regions->height()-m_regions->handleWidth());
-    const int top=qRound(total*(m_tasks->currentIndex()==2?m_signalRatio:uds?m_udsRatio:m_downloadRatio));
+    const bool signalPage=m_tasks->currentIndex()==2;
+    m_tasks->setMinimumHeight(signalPage?qRound(total*0.15):0);
+    const int top=qRound(total*(signalPage?m_signalRatio:uds?m_udsRatio:m_downloadRatio));
     m_regions->setSizes({top,total-top});
 }
 void ChannelPage::resizeEvent(QResizeEvent *event){
@@ -410,41 +442,45 @@ void ChannelPage::editDownload() {
     downloadRowLayout->addWidget(label("下载起始流程"));downloadRowLayout->addWidget(flow,1);
     form->addRow(downloadRow);
     auto checksWidget=new QWidget;auto grid=new QGridLayout(checksWidget);grid->setContentsMargins(0,0,0,0);
-    QVector<QCheckBox*> stepEnables,negativeChecks,timeoutChecks;
+    QVector<QCheckBox*> stepEnables,negativeChecks,timeoutChecks,errorFrameChecks;
     checksWidget->setStyleSheet("QCheckBox::indicator:disabled { background-color:#D9DDE3;border:1px solid #AAB2BE;border-radius:2px; } QCheckBox:disabled { color:#8993A2; }");
     for(int group=0;group<2;++group){
-        const int base=group*5;
-        for(int col=0;col<4;++col){auto header=label(QStringList({"步骤","使能","负响应","超时"})[col]);header->setObjectName("feedbackHeader");grid->addWidget(header,0,base+col);}
-        if(group==0)grid->setColumnMinimumWidth(4,16);
+        const int base=group*6;
+        for(int col=0;col<5;++col){auto header=label(QStringList({"步骤","使能","负响应","超时","错误帧"})[col]);header->setObjectName("feedbackHeader");grid->addWidget(header,0,base+col);}
+        if(group==0)grid->setColumnMinimumWidth(5,16);
     }
     QVector<QLabel*> stepLabels;
     const int rowsPerColumn=(boot::downloadSteps().size()+1)/2;
     for(int i=0;i<boot::downloadSteps().size();++i){
         const auto &step=boot::downloadSteps()[i];
         const auto id=QString::fromLatin1(step.id);
-        const int group=i/rowsPerColumn,base=group*5,row=i%rowsPerColumn+1;
+        const int group=i/rowsPerColumn,base=group*6,row=i%rowsPerColumn+1;
         auto stepLabel=label(QString("%1 · %2").arg(i+1,2,10,QChar('0')).arg(QString::fromUtf8(step.label)));
         stepLabel->setObjectName("step_"+id);stepLabels.append(stepLabel);
         auto stepEnable=new QCheckBox;stepEnable->setObjectName("enable_"+id);
         stepEnable->setChecked(profile.enabled(id));
-        stepEnable->setToolTip("勾选：下载时执行该步骤。未勾选：跳过该步骤，负响应和超时判定不可用。");
+        stepEnable->setToolTip("勾选：下载时执行该步骤。未勾选：跳过该步骤，负响应、超时和错误帧判定不可用。");
         auto negative=new QCheckBox;negative->setObjectName("negative_"+id);
         negative->setChecked(profile.checksNegativeResponse(id));
         negative->setToolTip("勾选：收到除 78 以外的负响应时停止。未勾选：忽略该负响应并继续流程。");
         auto timeout=new QCheckBox;timeout->setObjectName("timeout_"+id);
         timeout->setChecked(profile.checksTimeout(id));
         timeout->setToolTip(boot::suppressesPositiveResponse(id)?"本步骤开启正响应抑制，超时判定不可用。":"勾选：达到 P2/P2* 或总时限时停止。未勾选：达到时限后忽略该超时并继续下一步。");
+        auto errorFrame=new QCheckBox;errorFrame->setObjectName("errorFrame_"+id);
+        errorFrame->setChecked(profile.checksErrorFrame(id));
+        errorFrame->setToolTip("勾选：本步骤遇到通道错误帧时停止下载。未勾选：记录并丢弃错误帧，继续等待有效响应。");
+        grid->addWidget(errorFrame,row,base+4,Qt::AlignHCenter);
         grid->addWidget(stepLabel,row,base);
         grid->addWidget(stepEnable,row,base+1,Qt::AlignHCenter);
         grid->addWidget(negative,row,base+2,Qt::AlignHCenter);
         grid->addWidget(timeout,row,base+3,Qt::AlignHCenter);
-        stepEnables.append(stepEnable);negativeChecks.append(negative);timeoutChecks.append(timeout);
+        stepEnables.append(stepEnable);negativeChecks.append(negative);timeoutChecks.append(timeout);errorFrameChecks.append(errorFrame);
     }
-    grid->setColumnStretch(0,1);grid->setColumnStretch(5,1);
+    grid->setColumnStretch(0,1);grid->setColumnStretch(6,1);
     const auto selectedPolicy=[flow]{
         boot::FlashProfile selected;selected.flow=flow->currentData().toString();return selected;
     };
-    auto enableChecks=[stepEnables,negativeChecks,timeoutChecks]{
+    auto enableChecks=[stepEnables,negativeChecks,timeoutChecks,errorFrameChecks]{
         for(int i=0;i<negativeChecks.size();++i){
             stepEnables[i]->setEnabled(true);
             const bool active=stepEnables[i]->isChecked();
@@ -455,6 +491,7 @@ void ChannelPage::editDownload() {
             const bool fixedTimeout=boot::suppressesPositiveResponse(id)||boot::fixedUncheckedTimeout(id);
             if(fixedTimeout){QSignalBlocker blocker(timeoutChecks[i]);timeoutChecks[i]->setChecked(false);}
             timeoutChecks[i]->setEnabled(active&&!fixedTimeout);
+            errorFrameChecks[i]->setEnabled(active);
         }
     };
     for(auto stepEnable:stepEnables)connect(stepEnable,&QCheckBox::toggled,&dialog,[enableChecks](bool){enableChecks();});
@@ -468,7 +505,7 @@ void ChannelPage::editDownload() {
     });
     enableChecks();
 
-    auto policy=label("使能：勾选后执行该步骤；未勾选时跳过，且负响应/超时判定不可操作。负响应或超时判定勾选时遇到对应异常停止，未勾选时忽略并继续。App 默认全部使能；Boot 默认启用 10 03，其余 10 02 之前的步骤默认不启用。下载开始后本页不可修改。");policy->setWordWrap(true);policy->setObjectName("muted");
+    auto policy=label("使能：勾选后执行该步骤；未勾选时跳过，且负响应、超时和错误帧判定不可操作。勾选的判定遇到对应异常时停止。未勾选错误帧时丢弃坏帧并继续等待。App 默认全部使能；Boot 默认启用 10 03，其余 10 02 之前的步骤默认不启用。下载开始后本页不可修改。");policy->setWordWrap(true);policy->setObjectName("muted");
     const auto defaults=ChannelSettings::defaults(original.bus);
     boot::FlashProfile defaultProfile;QString defaultError;boot::FlashProfile::fromJson(defaults.downloadProfile,defaultProfile,defaultError);
     auto enabled=new QCheckBox("重复下载使能（默认关闭）");enabled->setObjectName("repeatDownloadEnabled");enabled->setChecked(original.repeatDownloadEnabled);
@@ -501,8 +538,8 @@ void ChannelPage::editDownload() {
     auto calibAddress=hexField("calibAddress",8,original.calibAddress.toUInt(nullptr,16)),calibLength=hexField("calibLength",8,original.calibLength.toUInt(nullptr,16));
     pair(left,"Calib 地址 / hex",calibAddress,defaults.calibAddress);pair(left,"Calib 长度 / hex",calibLength,defaults.calibLength);
     calibAddress->setToolTip("仅下载显式选择的Calib文件。BIN使用此地址，HEX保留文件绝对地址；目标ECU决定合法范围。");
-    calibLength->setToolTip("此长度用于31擦除，34使用文件实际长度且不得超出擦除区。文件须自带64字节标记及双CRC64，不自动补全。");
-    for(auto field:{bootLength,appLength})field->setToolTip("长度仅用于 31 擦除。34 使用单区 BIN 实际长度、已确认双区 BIN 的一半或 HEX 对应槽起始地址的连续长度；写入不得超过擦除区。B 地址本身不能证明双区；有歧义时停止，不补齐、不截断。");
+    calibLength->setToolTip("31 使用填写的擦除长度，34 使用文件实际长度。已识别的 Calib 包会校验 CRC32。");
+    for(auto field:{bootLength,appLength})field->setToolTip("31 使用填写的擦除长度，34 使用所选镜像的实际传输长度。HEX 保留源地址，起点与配置不一致时停止下载。");
     auto fingerprint=edit("fingerprintHex",38);fingerprint->setText(original.fingerprintHex);
     QString fpError;const auto defaultFingerprint=boot::t008::fingerprint(QDate::currentDate(),QByteArray("TEST-PLACEHOLDER"),fpError);
     fingerprint->setPlaceholderText("留空使用默认值");pair(left,"F184 / 19 bytes hex",fingerprint,QString::fromLatin1(defaultFingerprint.toHex()).toUpper());
@@ -511,19 +548,7 @@ void ChannelPage::editDownload() {
     pair(right,"擦除 RID / hex",erase,h(defaultProfile.eraseRoutine));pair(right,"校验 RID / hex",verifyRid,h(defaultProfile.verifyRoutine));pair(right,"依赖 RID / hex",dependencyRid,h(defaultProfile.dependencyRoutine));pair(right,"身份 DID / hex",did,h(defaultProfile.identityDid));
     auto block=decimal("consecutiveFrameByteLimit",3,4095,profile.consecutiveFrameByteLimit),resetWait=decimal("resetWaitMs",0,60000,profile.resetWaitMs);
     pair(right,"连续帧字节限制",block,QString::number(defaultProfile.consecutiveFrameByteLimit));pair(right,"复位等待 / ms",resetWait,QString::number(defaultProfile.resetWaitMs));
-    auto versionPanel=new QWidget;auto versionLayout=new QFormLayout(versionPanel);
-    auto versionHeader=new QWidget;auto versionHeaderLayout=new QHBoxLayout(versionHeader);versionHeaderLayout->setContentsMargins(0,0,0,0);
-    versionHeaderLayout->addWidget(label("默认值"),1);versionHeaderLayout->addWidget(label("使用值"),1);versionLayout->addRow("参数",versionHeader);
-    auto versionRow=[&](const QString &title,const char *name,bool checked,const QString &value,const QString &baseline){
-        auto caption=new QWidget;auto captionLayout=new QHBoxLayout(caption);captionLayout->setContentsMargins(0,0,0,0);
-        auto check=new QCheckBox(title);check->setObjectName(QString(name)+"Enabled");check->setChecked(checked);captionLayout->addWidget(check);
-        auto row=new QWidget;auto rowLayout=new QHBoxLayout(row);rowLayout->setContentsMargins(0,0,0,0);
-        auto initial=new QLineEdit(baseline);initial->setObjectName(QString("download_default_")+name);initial->setReadOnly(true);initial->setStyleSheet("QLineEdit { background:#EEF1F4;color:#687582; }");
-        auto field=edit(name,32);field->setText(value);field->setEnabled(checked);connect(check,&QCheckBox::toggled,field,&QWidget::setEnabled);
-        rowLayout->addWidget(initial);rowLayout->addWidget(field);versionLayout->addRow(caption,row);return qMakePair(check,field);
-    };
-    auto appVersion=versionRow("App 版本","expectedAppVersion",original.checkAppVersion,original.expectedAppVersion,defaults.expectedAppVersion);
-    form->addRow(versionPanel);form->addRow(checksWidget);form->addRow(policy);
+    form->addRow(checksWidget);form->addRow(policy);
     auto error=label("");error->setObjectName("inlineError");error->setWordWrap(true);error->hide();outer->addWidget(error);
     auto buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);outer->addWidget(buttons);
     buttons->button(QDialogButtonBox::Ok)->setText("保存");buttons->button(QDialogButtonBox::Cancel)->setText("取消");
@@ -544,14 +569,13 @@ void ChannelPage::editDownload() {
         s.bootAddress=bootAddress->text();s.bootEraseLength=bootLength->text();
         s.bootBAddress=bootBAddress->text().trimmed();s.applicationBAddress=appBAddress->text().trimmed();
         s.calibAddress=calibAddress->text().trimmed();s.calibLength=calibLength->text().trimmed();
-        s.checkAppVersion=appVersion.first->isChecked();s.expectedAppVersion=appVersion.second->text().trimmed();
-        if(s.checkAppVersion&&s.expectedAppVersion.isEmpty()){error->setText("请填写启用的版本值");error->show();return;}
         if(txId){s.downloadTxId=txId->text();s.downloadRxId=rxId->text();}
         if(nad)s.nad=nad->text().trimmed().toUpper();
-        profile.flow=flow->currentData().toString();profile.stepEnabled={};profile.negativeResponseChecks={};profile.timeoutChecks={};
+        profile.flow=flow->currentData().toString();profile.stepEnabled={};profile.negativeResponseChecks={};profile.timeoutChecks={};profile.errorFrameChecks={};
         for(int i=0;i<stepEnables.size();++i){
             profile.stepEnabled[boot::downloadSteps()[i].id]=stepEnables[i]->isChecked();
             profile.negativeResponseChecks[boot::downloadSteps()[i].id]=negativeChecks[i]->isChecked();
+            profile.errorFrameChecks[boot::downloadSteps()[i].id]=errorFrameChecks[i]->isChecked();
             profile.timeoutChecks[boot::downloadSteps()[i].id]=timeoutChecks[i]->isChecked();
         }
         profile.keyLibrary=keyLibrary->text();profile.simulationOnly=false;
@@ -657,6 +681,7 @@ void ChannelPage::addDownloadFiles(){
         if(suggestedRole=="driver")choice="Driver";
         else if(suggestedRole=="app")choice="App";
         else if(suggestedRole=="boot")choice="Boot";
+        else if(suggestedRole=="calib")choice="Calib";
         else {bool ok=false;choice=QInputDialog::getItem(this,"无法自动识别文件类型",QFileInfo(path).fileName(),{"Driver","Boot","Calib","App"},0,false,&ok);if(!ok)continue;}
         const auto role=choice=="Driver"?QString("driver"):choice=="Boot"?QString("boot"):choice=="Calib"?QString("calib"):QString("app");
         bool conflict=false;for(int row=0;row<m_imageTable->rowCount();++row)conflict|=m_imageTable->item(row,0)->data(Qt::UserRole).toString()==role;
@@ -737,16 +762,16 @@ void ChannelPage::exportFrames(){
     if(!ok)return;
     m_vm->flushMonitorFrames();
     const FrameBatch frames=scope==scopes[1]?m_frameProxy->filteredHistory():m_vm->frames()->history();
-    exportFrameBatch(frames,"导出当前缓存报文");
+    exportFrameBatch(frames,"导出当前缓存报文",scope==scopes[0]?m_vm->frames()->peakReads():PeakReadBatch{});
 }
-void ChannelPage::exportFrameBatch(const FrameBatch &frames,const QString &title){
+void ChannelPage::exportFrameBatch(const FrameBatch &frames,const QString &title,PeakReadBatch raw){
     QString filter="BLF (*.blf)";
     auto user=qEnvironmentVariable("USERNAME");if(user.isEmpty())user=qEnvironmentVariable("USER");if(user.isEmpty())user="user";
     const auto epoch=m_vm->frames()->startedEpochMs();const auto stamp=QDateTime::fromMSecsSinceEpoch(epoch?epoch:QDateTime::currentMSecsSinceEpoch()).toString("yyyyMMdd_HHmmss_zzz");
     QString name="Qt-SimpleCN_"+m_vm->settings().softwareId+"_"+user+"_"+stamp;name.replace(QRegularExpression("[<>:\"/\\\\|?*]"),"_");
     auto file=QFileDialog::getSaveFileName(this,Language::text(title),name,"BLF (*.blf);;ASC (*.asc);;CSV (*.csv)",&filter);
     if(file.isEmpty())return;if(QFileInfo(file).suffix().isEmpty())file+=filter.startsWith("BLF")?".blf":filter.startsWith("CSV")?".csv":".asc";QString error;
-    m_vm->log(m_vm->exportFrames(file,frames,error)?"已导出报文："+file:error);
+    m_vm->log(m_vm->exportFrames(file,frames,error,raw)?"已导出报文："+file:error);
 }
 void ChannelPage::exportLogs(){
     const auto file=QFileDialog::getSaveFileName(this,Language::text("导出运行日志"),m_vm->settings().softwareId+"-log.txt","Text (*.txt)");

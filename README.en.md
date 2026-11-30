@@ -6,7 +6,7 @@
 
 [简体中文](README.md) · English · [GitHub: SimpleCN](https://github.com/qwcfgd/SimpleCN)
 
-![Version](https://img.shields.io/badge/version-1.61-2563eb)
+![Version](https://img.shields.io/badge/version-1.68-2563eb)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-475569)
 ![Qt](https://img.shields.io/badge/Qt-5_%7C_6-41cd52)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-blue)](LICENSE)
@@ -16,6 +16,36 @@ Developed with assistance from OpenAI Codex.
 [Quick start](#quick-start) · [User guide (Chinese)](docs/User-Guide.md)
 
 </div>
+
+Physical LIN downloads at 19,200 bit/s use a fixed 10 ms slot shared by request headers (0x3C) and response polling headers (0x3D). Each slot submits one frame. Transmit confirmation, protocol waits, and host scheduling can extend the observed interval. Manual diagnostics and other baud rates still use their diagnostic scheduling settings.
+
+## V1.68
+
+- Uses CRC32 package verification. Supports T010 dual App and single Boot, plus T008/T009 dual Boot and single App. Boot and App pairs use the actual lengths declared in each member’s leading descriptor page. The two member lengths may differ. An unrecognized layout is handled as one member using the selected file role and destination.
+
+## V1.67
+
+- Physical LIN downloads at 19,200 bit/s share a single 10 ms slot for requests and response polling.
+- Each CAN and LIN download step now has an Error frame checkbox. It defaults to cleared for 10 02 (programming session) and 11 01 (ECU reset), and to checked for all other steps. Missing settings use these defaults, while explicitly saved values still apply. The checkbox is disabled when the step is disabled.
+- When checked, a frame error on the selected channel stops the download and identifies the active step in the log. When cleared, the monitor still records bad frames and the host continues waiting for a valid response on the existing schedule. Negative responses and timeouts follow their own settings. Driver failures, disconnections, and independent channel faults still stop downloads.
+
+## V1.66
+
+- Each automatic LIN download starts with a bus wake-up. The PEAK master waits at least 100 ms after confirming the separate 0x3D header slot before sending the first diagnostic request. A failed or cancelled wake-up stops the download.
+- The monitor shows one final result per actual LIN slot. Relative time and intervals between adjacent physical reads in the same PEAK clock segment use device microseconds. The local computer time remains available separately.
+- Export the full, unfiltered capture to save PEAK frames and status events. CSV includes the original fields in the file. ASC and BLF each include a companion `.peak.jsonl` file with the standard file’s SHA-256.
+
+## V1.65
+
+- SimpleCN detects the download type when possible and offers manual selection for unrecognized files. BIN downloads use the entered address. The ECU decides which destination ranges it accepts. Review the displayed erase and transfer ranges before starting. Entering another valid partition can erase it.
+- Intel HEX retains its absolute addresses. A conflict with the configured start stops the download and displays both sets of parameters.
+- T010 CRC32 page packages use each member's declared length for A/B selection, with integrity checks for the marker and body. Earlier T008, T009 and T010 formats remain supported. The ECU does not verify publisher signatures for this T010 format.
+- Removed the App version comparison and its download gate. F189 version reading and display remain available.
+
+## V1.64
+
+- DBC imports retain multiple definitions of the same CAN ID. Select a definition in the message tree to resolve ambiguity. Correct an unrepresentable initial signal value before enabling that frame for transmission.
+- Use the context menu or Delete to remove selected queue entries. Adding messages preserves the source tree position. On the signal transmission tab, the frame monitor can occupy about 85% of the available height.
 
 ## V1.60
 

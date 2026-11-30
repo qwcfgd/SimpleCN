@@ -20,3 +20,18 @@ ChannelSettings 继承 ChannelPageInitialValues，不再复制字段初值；创
 协议库的 FlashProfile / CanOptions / SessionOptions 保留独立协议层默认值，供非 UI 调用及历史协议测试使用；实际页面运行时由 ChannelSettings 提供参数。协议层不依赖 QWidget，默认配置头只包含 Qt Core 类型与步骤元数据。
 
 构建使用 stage6-qt6 / stage6-qt5 预设。Windows 图标在 resources/app.rc 中引用根目录 SimpleCN.ico，同时 Qt 窗口通过 qrc 使用同一文件。
+
+## 正式产品兼容配置
+
+`product-compatibility.json` 随包放在 `SimpleCN.exe` 同级目录。正式配置与 ROM 标记解码器使用相同的构建来源。通道设置、历史配置、测试模式和文件自身的标签均不提供备用产品值。
+
+```json
+{
+  "projectKeyword": "32144TST",
+  "hardwareCode": "A"
+}
+```
+
+`projectKeyword` 对应标签的前八个 ASCII 字节。`hardwareCode` 对应标签版本字段的第一个字节。长硬件展示版本无需填写。
+
+每轮自动下载在发送帧头前读取配置，验证 FlashDriver 和选中文件的每个成员。项目关键字和硬件代号与配置逐字节比较。Boot、App、Calib 的三个软件阶段字节与 FlashDriver 逐字节比较。其后四字节追溯码不参与匹配。手工选择文件角色仍须有有效标签。失败弹窗显示文件、角色、槽、字段、实际值和期望值。

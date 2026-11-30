@@ -7,6 +7,7 @@
 #include <limits>
 #include "domain/ChannelDefaults.h"
 #include "domain/SignalTypes.h"
+#include "domain/PeakRead.h"
 namespace host {
 struct ChannelSettings : ChannelPageInitialValues {
     ChannelSettings();
@@ -16,8 +17,6 @@ struct ChannelSettings : ChannelPageInitialValues {
     QString bootAddress="00005000",bootEraseLength="00014000";
     QString calibAddress="0007E000",calibLength="00001000";
     QString bootBAddress="00068000",applicationBAddress; // Empty B disables an unconfigured alternate slot.
-    bool checkAppVersion=false;
-    QString expectedAppVersion="";
     QString cddPath,cddEcu,cddVariant;
     int udsRepeatCount=1,udsRepeatDelayMs=1000;
     bool udsRepeatEnabled=false;
@@ -47,6 +46,11 @@ struct FrameRecord {
     quint32 errorFlags=0;
     QString detail;
     bool hardwareStatus=false;
+    // Nonzero only for a physical PEAK read in one uninterrupted clock domain.
+    // A device timestamp of zero is valid.
+    quint64 peakClockDomain=0;
+    bool intervalFromHardware=false;
+    PeakReadPtr peakRead;
 };
 using FrameBatch=QVector<FrameRecord>;
 enum class TaskState {Idle,Running,Completed,Cancelled,Failed};

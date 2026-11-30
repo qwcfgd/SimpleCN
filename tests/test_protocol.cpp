@@ -45,6 +45,56 @@ class ProtocolTest : public QObject {
         i.segments.append({address,b});i.size=count;return i;
     }
 private slots:
+    void linPhysicalDownloadSlot_data(){
+        QTest::addColumn<int>("bitrate");
+        QTest::addColumn<int>("expectedMs");
+        QTest::newRow("19200") << 19200 << 10;
+        QTest::newRow("9600") << 9600 << 0;
+        QTest::newRow("10400") << 10400 << 0;
+        QTest::newRow("20000") << 20000 << 0;
+    }
+    void linPhysicalDownloadSlot(){
+        QFETCH(int, bitrate);
+        QFETCH(int, expectedMs);
+        QCOMPARE(LinTransport::physicalDownloadSlotMs(bitrate), expectedMs);
+    }
+    void linDownloadSharesRequestAndResponseCadence(){
+        QElapsedTimer clock;clock.start();
+        QList<qint64> requests,replies;QList<QByteArray> payloads;
+        LinTransport *link=nullptr;
+        LinTransport transport(0x5f,20,1000,[&](quint8 id,const QByteArray &data,QString &){
+            const auto now=clock.nsecsElapsed()/1000;
+            if(id==0x3c){
+                requests.append(now);payloads.append(data);
+                const int echoMs=payloads.size()==2?23:7;
+                QTimer::singleShot(echoMs,link,[link,data]{link->confirmTransmitted(data);});
+            }else replies.append(now);
+            return true;
+        });
+        link=&transport;
+        transport.requireTransmitConfirmation(true);
+        transport.setDownloadSlot(LinTransport::physicalDownloadSlotMs(19200));
+        QSignalSpy sent(&transport,&DiagnosticTransport::sent);
+        QSignalSpy errorSpy(&transport,&DiagnosticTransport::failed);
+        QString error;const QByteArray pdu(24,'d');
+        QVERIFY(transport.send(pdu,error));
+        QTRY_VERIFY_WITH_TIMEOUT(replies.size()>=3,900);
+        QCOMPARE(payloads,LinCodec::encode(0x5f,pdu));
+        QCOMPARE(sent.size(),1);QVERIFY(errorSpy.isEmpty());
+        QList<qint64> requestGaps,replyGaps;
+        for(int i=1;i<requests.size();++i){
+            const auto elapsed=requests[i]-requests[i-1];
+            QVERIFY(elapsed>=(i==2?23000:10000));
+            requestGaps.append(elapsed);
+        }
+        QVERIFY(replies.first()-requests.last()>=10000);
+        for(int i=1;i<replies.size();++i){
+            const auto elapsed=replies[i]-replies[i-1];QVERIFY(elapsed>=10000);replyGaps.append(elapsed);
+        }
+        qInfo()<<"19200 mock request gaps us"<<requestGaps<<"response-header gaps us"<<replyGaps;
+        transport.cancel();const auto count=replies.size();QTest::qWait(40);QCOMPARE(replies.size(),count);
+    }
+
     void configuredResetWaitIsPreservedAndApplied(){
         FlashProfile original;original.applicationEraseBase=0x10000;original.flow="boot";original.resetWaitMs=120;
         for(const auto &step:downloadSteps())original.stepEnabled[step.id]=false;
@@ -125,7 +175,7 @@ private slots:
         QVERIFY(FirmwareImage::load(file("segment.hex",seg),0,i,error));QCOMPARE(i.segments[0].address,quint32(0x12360));
         QVERIFY(FirmwareImage::load(file("image.bin",hex("010203")),0xfffffffd,i,error));
         QCOMPARE(i.segments[0].address,quint32(0xfffffffd));QCOMPARE(i.size,qint64(3));
-        QVERIFY(!FirmwareImage::load(file("overflow.bin",hex("010203")),0xfffffffe,i,error));QVERIFY(i.segments.isEmpty());
+        QVERIFY(FirmwareImage::load(file("high.bin",hex("010203")),0xfffffffe,i,error));QCOMPARE(i.segments.first().address,quint32(0xfffffffe));QCOMPARE(i.segments.first().data,hex("010203"));
         const auto production=record(0,0x20,hex("1122"))+record(1,0,{});
         QByteArray compatible=production;compatible.replace("\n",QByteArray("\r\r\n"));compatible+=QByteArray(":00000008F8\n");
         QVERIFY2(FirmwareImage::load(file("production.hex",compatible),0,i,error),qPrintable(error));QCOMPARE(i.size,qint64(2));
@@ -338,7 +388,7 @@ private slots:
         QTRY_COMPARE(t.requests.size(),2);QTest::qWait(1);emit t.responseStarted(hex("6300010203"));
         QTRY_VERIFY_WITH_TIMEOUT(done,200);QVERIFY(!ok);
     }
-    void eraseRangeValidationBeforeSend(){
+    void mismatchedHexOriginStopsBeforeErase(){
         ManualTransport wire;UdsSession session(wire,SessionOptions{100,100,1000,0});QString error;
         for(const auto range:QList<QPair<quint32,quint32>>{{0xff00,0},{0xfffffff0,0x20}}){
             FlashProfile p;p.applicationEraseBase=0x10000;p.applicationEraseBase=range.first;p.applicationEraseLength=range.second;

@@ -20,6 +20,8 @@ class FrameTableModel : public QAbstractItemModel {
     const signal::FrameDefinition *definition(const FrameRecord &) const;
     signal::Database database_;
     QHash<quint64, int> frame_rows_;
+    QHash<quint64, QString> ambiguous_names_;
+    QMap<QString,QString> choices_;
     QHash<quint64, QString> custom_names_;
     signal::Bus custom_bus_ = signal::Bus::Can;
   };
@@ -65,6 +67,8 @@ class FrameTableModel : public QAbstractItemModel {
   int windowSize() const {
     return m_windowSize;
   }
+  void appendPeakReads(const PeakReadBatch &reads){m_peakReads+=reads;}
+  const PeakReadBatch &peakReads() const {return m_peakReads;}
   const FrameBatch &history() const {
     return m_history;
   }
@@ -76,7 +80,7 @@ class FrameTableModel : public QAbstractItemModel {
   void setRolling(bool);
   void setPaused(bool);
   void setHistoryStart(qint64);
-  void setDatabase(signal::Database);
+  void setDatabase(signal::Database, const QMap<QString,QString> &choices = {});
   void setCustomNames(signal::Bus, QHash<quint64, QString>);
   void setDisplayFilter(std::function<bool(const FrameRecord &)>,
                         bool defaultDirections = false);
@@ -109,6 +113,7 @@ class FrameTableModel : public QAbstractItemModel {
   const FrameRecord &viewHistoryAt(qint64 index) const {
     return m_history.at(m_viewFilter ? m_filteredHistory.at(index) : index);
   }
+  PeakReadBatch m_peakReads;
   FrameBatch m_rows, m_history;
   QHash<QString, FrameRecord> m_firstFrames;
   std::function<bool(const FrameRecord &)> m_viewFilter;
@@ -126,6 +131,12 @@ class FrameTableModel : public QAbstractItemModel {
   qint64 m_windowStart = 0;
   int m_windowSize = 0;
   quintptr m_nextToken = 1;
+  struct ClockAnchor {
+    quint64 hardwareUs;
+    qint64 relativeUs;
+  };
+  QHash<quint64,ClockAnchor> m_peakAnchors;
+  quint64 m_previousDomain=0,m_previousHardwareUs=0;
   double m_relativeOriginUs = 0;
   qint64 m_startedEpochMs = 0;
   bool m_hasRelativeOrigin = false;

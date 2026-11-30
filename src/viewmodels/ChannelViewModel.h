@@ -46,7 +46,7 @@ public:
     bool updateDownloadFiles(const QJsonArray &,QString &error);
     static QStringList imageCandidates(const QString &path);
     bool exportLogs(const QString &,QString &error)const;
-    bool exportFrames(const QString &,const FrameBatch &,QString &error)const;
+    bool exportFrames(const QString &,const FrameBatch &,QString &error,const PeakReadBatch &raw={})const;
     bool flashProfile(boot::FlashProfile &profile,QString &error)const;
     bool updateDownloadSettings(const ChannelSettings &settings,const boot::FlashProfile &profile,QString &error);
     const diag::Database &diagnosticDatabase()const{return m_database;}
@@ -66,7 +66,6 @@ public slots:
     void toggleConnection();
     void refresh();
     void start();
-    void confirmPackage(quint64,bool);
     void cancel();
     void scanHeaders();
     void clearLogs();
@@ -76,10 +75,10 @@ signals:
     void hardwareListChanged();
     void settingsChanged();
     void logAdded(QString);
+    void downloadPreflightFailed(QString);
     void logsCleared();
     void diagnosticDatabaseChanged();
     void diagnosticFinished(bool,QByteArray,QString);
-    void packageConfirmationRequested(quint64,QString);
 private:
     QString downloadInputHint()const;
     void selectAvailableHardware();

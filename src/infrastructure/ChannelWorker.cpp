@@ -1,5 +1,7 @@
 #include "domain/TraceClock.h"
 #include "ChannelWorker.h"
+#include "DownloadProduct.h"
+#include <atomic>
 #include "model/FramePresentation.h"
 #include <QScopedValueRollback>
 #include <QThread>
@@ -26,6 +28,65 @@ static bool downloadInputsReady(const ChannelSettings &s){
         driver|=role=="driver";program|=role=="boot"||role=="calib"||role=="app";
     }
     return program&&driver;
+}
+static quint64 nextPeakClockDomain(){
+    static std::atomic<quint64> sequence{0};
+    return sequence.fetch_add(1,std::memory_order_relaxed)+1;
+}
+void ChannelWorker::stampPeakRead(FrameRecord &record){
+    if(!m_peakClockDomain)return;
+    if(record.hardwareUs<m_lastPeakStamp)m_peakClockDomain=nextPeakClockDomain();
+    record.peakClockDomain=m_peakClockDomain;
+    m_lastPeakStamp=record.hardwareUs;
+}
+QSharedPointer<PeakRead> ChannelWorker::peakEvent(){
+    auto event=QSharedPointer<PeakRead>::create();
+    event->session=m_peakSession;event->sequence=++m_peakSequence;
+    event->channel=m_settings.softwareId;event->hardwareKey=m_session->configuration().hardwareKey;
+    event->boundHandle=m_session->configuration().preferredHandle;event->hostCaptureUs=captureTimeUs();
+    return event;
+}
+PeakReadBatch ChannelWorker::capturePlin(const TLINRcvMsg *messages,DWORD count,TLINError status,bool monitor){
+    PeakReadBatch reads;
+    if(!m_peakClockDomain || !count)return reads;
+    reads.reserve(int(count));
+    for(DWORD i=0;i<count;++i){
+        const auto &m=messages[i];auto r=peakEvent();
+        r->hardwareHandle=m.hHw;r->timestampUs=m.TimeStamp;r->sdkReadStatus=status;
+        r->fields=PlinReadFields{m.Type,m.FrameId,m.Length,m.Direction,m.ChecksumType,m.Checksum,m.ErrorFlags};
+        std::copy_n(m.Data,8,r->data.begin());
+        if(m.hHw==r->boundHandle){
+            if(monitor && m.Type==mstStandard){
+                FrameRecord stamp;stamp.hardwareUs=m.TimeStamp;stampPeakRead(stamp);
+            }
+            r->clockDomain=m_peakClockDomain;
+        }
+        reads.append(r);
+    }
+    emit peakReads(reads);return reads;
+}
+PeakReadBatch ChannelWorker::capturePcan(const TPCANMsg *messages,const TPCANTimestamp *stamps,DWORD count,bool tail,unsigned long status){
+    PeakReadBatch reads;
+    if(!m_peakClockDomain)return reads;
+    for(DWORD i=0;i<count+DWORD(tail);++i){
+        const auto &m=messages[i];const auto &t=stamps[i];auto r=peakEvent();
+        r->hardwareHandle=r->boundHandle;r->sdkReadStatus=(i<count || status==PCAN_ERROR_ILLDATA)?PCAN_ERROR_OK:status;
+        r->timestampUs=(quint64(t.millis_overflow)<<32)*1000+quint64(t.millis)*1000+t.micros;
+        if(i<count){FrameRecord stamp;stamp.hardwareUs=r->timestampUs;stampPeakRead(stamp);}
+        r->clockDomain=m_peakClockDomain;
+        r->fields=PcanReadFields{m.ID,m.MSGTYPE,m.LEN,t.millis,t.millis_overflow,t.micros};
+        std::copy_n(m.DATA,8,r->data.begin());reads.append(r);
+    }
+    if(!reads.isEmpty())emit peakReads(reads);
+    return reads;
+}
+bool ChannelWorker::clearLinQueue(){
+    return m_lin->clearMsgObserved([this](const TLINRcvMsg *m,DWORD n,TLINError status){capturePlin(m,n,status,false);});
+}
+void ChannelWorker::noteLinCancel(const QString &origin){
+    if(m_linEvidence){
+        auto r=peakEvent();r->fields=LinCancelFields{origin};emit peakReads({r});
+    }
 }
 static void stampFrame(FrameRecord &record){
     const auto now=QDateTime::currentDateTime();record.epochMs=now.toMSecsSinceEpoch();
@@ -118,6 +179,22 @@ void ChannelWorker::createSession() {
             emit connectionGenerationChanged(m_session->generation());
             const auto c=m_session->configuration();
             m_settings.hardwareKey=c.hardwareKey;m_settings.handle=c.preferredHandle;
+            const bool peak=!m_settings.simulation &&
+                ((m_lin && c.hardwareKey.startsWith("lin:")) || (m_can && c.hardwareKey.startsWith("can:")));
+            m_peakClockDomain=peak?nextPeakClockDomain():0;
+            m_lastPeakStamp=0;
+            m_peakSession=peak?QUuid::createUuid():QUuid();m_peakSequence=0;m_linSubmission=0;
+            m_linEvidence=peak && m_lin && qEnvironmentVariableIntValue("SIMPLECN_PEAK_LIN_EVIDENCE")==1;
+            if(m_linEvidence){
+                m_lin->setWriteObserver([this](const TLINMsg &msg,const TLINError *result){
+                    const auto observedUs=captureTimeUs();
+                    if(!result){m_submittedMessage=msg;m_writeBeginUs=observedUs;++m_linSubmission;return;}
+                    const auto &sent=m_submittedMessage;
+                    auto r=peakEvent();r->hostCaptureUs=observedUs;
+                    r->fields=PlinWriteFields{m_linSubmission,m_writeBeginUs,*result,sent.FrameId,sent.Length,sent.Direction,sent.ChecksumType,sent.Checksum};
+                    std::copy_n(sent.Data,8,r->data.begin());emit peakReads({r});
+                });
+            }else if(m_lin)m_lin->setWriteObserver({});
             emit bindingChanged(c.hardwareKey,c.preferredHandle);
             bindCanReceiveNotifier(!m_reconnectingCan);
         }
@@ -136,6 +213,8 @@ void ChannelWorker::createSession() {
                 handleCanState(state,detail);return;
             }
         }
+        if(m_lin && m_running && health!=Health::Ready && health!=Health::Sleeping)
+            failPreview(detail);
         emit healthChanged(health,detail,m_reconnectingCan);
     });
     connect(m_session.get(),&SoftwareChannel::connectionClosing,this,[this](){
@@ -309,14 +388,24 @@ void ChannelWorker::beginPreviewRound() {
     emit taskChanged(TaskState::Running,0,QString("第 %1/%2 次 · 检查镜像").arg(m_round).arg(m_totalRounds));
     beginDownload();
 }
+void ChannelWorker::restoreCanErrorReception(){
+    if(!m_canDownloadReception)return;
+    if(m_can && !m_can->setDownloadErrorReception(false)){
+        emit logMessage("恢复 CAN 错误帧接收设置失败 · "+m_can->lastErrorText());
+        return;
+    }
+    m_canDownloadReception=false;
+}
 void ChannelWorker::failPreview(const QString &reason) {
-    ++m_confirmationId;m_confirmationPending=false;m_stagedApp={};m_stagedDriver={};m_stagedBoot={};m_stagedCalib={};
+    restoreCanErrorReception();
+    m_afterWake={};
     m_operations.release(OperationCoordinator::Task::Download);
     if(m_job)m_job->cancel();
     m_repeat->stop();m_running=m_waiting=false;m_receive->setInterval(20);
     emit taskChanged(TaskState::Failed,m_progress,"下载停止 · "+reason);emit logMessage((m_totalRounds>1?QString("\u91cd\u590d\u4e0b\u8f7d\u5df2\u505c\u6b62\uff1a"):QString("\u4e0b\u8f7d\u5df2\u505c\u6b62\uff1a"))+reason);
 }
 void ChannelWorker::completeRound(const QString &result) {
+    restoreCanErrorReception();
     if(!m_running)return;
     m_progress=100;
     emit logMessage(QString("第 %1/%2 次下载完成").arg(m_round).arg(m_totalRounds));
@@ -332,77 +421,73 @@ void ChannelWorker::completeRound(const QString &result) {
     }
 }
 void ChannelWorker::clearProtocol(){
+    m_firstLinWrite.clear();m_firstLinStep.clear();
+    restoreCanErrorReception();
+    m_afterWake={};
     m_operations.release(OperationCoordinator::Task::Diagnostic);
     if(m_job)m_job->cancel();
     m_job.reset();m_uds.reset();m_transport.reset();m_ecu.reset();m_canTransport.reset();m_canEcu.reset();m_manualMode=false;
     emit diagnosticActivity(false);
 }
-void ChannelWorker::beginDownload(bool confirmed){
+void ChannelWorker::beginDownload(){
     clearProtocol();
+    if(m_lin && !m_settings.simulation){
+        QString detail;
+        const auto health=m_lin->hardwareHealth(&detail);
+        if(health!=Health::Ready && health!=Health::Sleeping){failPreview(detail);return;}
+    }
     boot::FirmwareImage application,driver,bootBundle,calibration;QString error;
     boot::FlashProfile profile;
     if(!boot::FlashProfile::fromJson(m_settings.downloadProfile,profile,error)){failPreview(error);return;}
-    auto loadApp=[&](const QString &path,quint32 base,quint32 b,bool hasB,quint32 length,boot::FirmwareImage &image){
-        return profile.isS32kV2()||hasB?boot::FirmwareImage::loadTarget(path,base,b,hasB,length,image,error):boot::FirmwareImage::load(path,base,image,error);
+    const auto rejectPreflight=[this](const QString &detail){
+        failPreview(detail);
+        emit downloadPreflightFailed(detail);
     };
-    if(confirmed){application=std::move(m_stagedApp);driver=std::move(m_stagedDriver);bootBundle=std::move(m_stagedBoot);calibration=std::move(m_stagedCalib);}
-    else if(!m_settings.downloadFiles.isEmpty()){
-        QJsonArray files;if(!effectiveDownloadFiles(m_settings.downloadFiles,files)){failPreview("Invalid download file list");return;}
-        for(const auto &value:files){
-            const auto row=value.toObject();const auto role=row.value("role").toString(),path=row.value("path").toString();
-            auto *image=role=="driver"?&driver:role=="boot"?&bootBundle:role=="calib"?&calibration:&application;
-            const quint32 base=role=="driver"?m_settings.flashAddress.toUInt(nullptr,16):role=="boot"?m_settings.bootAddress.toUInt(nullptr,16):m_settings.applicationAddress.toUInt(nullptr,16);
-            const bool isBoot=role=="boot";
-            const auto b=(isBoot?m_settings.bootBAddress:m_settings.applicationBAddress);
-            const auto length=(isBoot?m_settings.bootEraseLength:m_settings.applicationLength).toUInt(nullptr,16);
-            const bool loaded=role=="calib"?boot::FirmwareImage::loadCalibration(path,m_settings.calibAddress.toUInt(nullptr,16),m_settings.calibLength.toUInt(nullptr,16),*image,error):role=="driver"?boot::FirmwareImage::load(path,base,*image,error):isBoot?boot::FirmwareImage::loadTarget(path,base,b.toUInt(nullptr,16),!b.isEmpty(),length,*image,error):loadApp(path,base,b.toUInt(nullptr,16),!b.isEmpty(),length,*image);
-            if(!loaded){failPreview(error);return;}
+    DownloadProduct product;
+    if(!DownloadProduct::load(product,error)){rejectPreflight(error);return;}
+
+    QJsonArray files;
+    if(m_settings.downloadFiles.isEmpty()){
+        files.append(QJsonObject{{"role","driver"},{"path",m_settings.flashPath}});
+        files.append(QJsonObject{{"role","app"},{"path",m_settings.applicationPath}});
+    }else if(!effectiveDownloadFiles(m_settings.downloadFiles,files,&error)){
+        rejectPreflight(error);
+        return;
+    }
+    // effectiveDownloadFiles orders FlashDriver before the other members.
+    QByteArray driverStage;
+    for(const auto &value:files){
+        const auto row=value.toObject();
+        const auto role=row.value("role").toString();
+        const auto path=row.value("path").toString();
+        const quint32 kind=role=="driver"?ROM_MARKER_DRIVER:role=="boot"?ROM_MARKER_BOOT:
+            role=="calib"?ROM_MARKER_CAL:ROM_MARKER_APP;
+        auto &image=kind==ROM_MARKER_DRIVER?driver:kind==ROM_MARKER_BOOT?bootBundle:
+            kind==ROM_MARKER_CAL?calibration:application;
+        const auto baseText=kind==ROM_MARKER_DRIVER?m_settings.flashAddress:kind==ROM_MARKER_BOOT?m_settings.bootAddress:
+            kind==ROM_MARKER_CAL?m_settings.calibAddress:m_settings.applicationAddress;
+        const auto bText=kind==ROM_MARKER_BOOT?m_settings.bootBAddress:
+            kind==ROM_MARKER_APP?m_settings.applicationBAddress:QString();
+        const auto lengthText=kind==ROM_MARKER_BOOT?m_settings.bootEraseLength:kind==ROM_MARKER_CAL?m_settings.calibLength:
+            kind==ROM_MARKER_APP?m_settings.applicationLength:QString();
+        const auto base=baseText.toUInt(nullptr,16);
+        if(!boot::FirmwareImage::load(path,base,image,error)){
+            rejectPreflight(downloadCheckDetail(path,downloadRoleName(kind),QStringLiteral("未识别"),
+                QStringLiteral("文件"),error,QStringLiteral("可读取的 BIN 或 Intel HEX")));
+            return;
         }
-    }else if(!loadApp(m_settings.applicationPath,m_settings.applicationAddress.toUInt(nullptr,16),m_settings.applicationBAddress.toUInt(nullptr,16),!m_settings.applicationBAddress.isEmpty(),m_settings.applicationLength.toUInt(nullptr,16),application)||
-       !boot::FirmwareImage::load(m_settings.flashPath,m_settings.flashAddress.toUInt(nullptr,16),driver,error)){failPreview(error);return;}
-    if(!confirmed&&(profile.isT008()||profile.isS32kV2()||boot::t008::looksLikeImage(application)||boot::t008::looksLikeDriver(driver))&&
+        if(!product.check(image,path,kind,driverStage,error)){rejectPreflight(error);return;}
+        QVector<boot::Segment> primary,alternate;
+        if(!boot::FirmwareImage::planSlots(image,base,bText.toUInt(nullptr,16),!bText.isEmpty(),
+                                         lengthText.toUInt(nullptr,16),primary,alternate,error)){
+            rejectPreflight(downloadCheckDetail(path,downloadRoleName(kind),
+                QStringLiteral("按配置映射"),QStringLiteral("下载地址"),error,
+                QStringLiteral("完整成员与用户配置的目标地址一致")));
+            return;
+        }
+    }
+    if((profile.isT008()||profile.isS32kV2()||boot::t008::looksLikeImage(application)||boot::t008::looksLikeDriver(driver))&&
        ((profile.enabled("driver36")&&!profile.enabled("driver34"))||(profile.enabled("app36")&&!profile.enabled("app34")))){failPreview("TransferData requires RequestDownload");return;}
-    if(!confirmed&&(!profile.isT010V2())&&(profile.isS32kV2()||boot::FirmwareImage::hasCurrentMarker(driver)||boot::FirmwareImage::hasCurrentMarker(application)||boot::FirmwareImage::hasCurrentMarker(bootBundle)||boot::FirmwareImage::hasCurrentMarker(calibration))){
-        QVector<QPair<boot::Segment,quint32>> selected;
-        for(const auto &part:driver.segments)selected.append({part,ROM_MARKER_DRIVER});
-        for(const auto &part:calibration.segments)selected.append({part,ROM_MARKER_CAL});
-        auto collect=[&](const boot::FirmwareImage &image,quint32 kind,const QString &base,const QString &b,const QString &capacity){
-            if(image.segments.isEmpty())return true;
-            QVector<boot::Segment> primary,alternate;
-            if(!boot::FirmwareImage::planSlots(image,base.toUInt(nullptr,16),b.toUInt(nullptr,16),!b.isEmpty(),capacity.toUInt(nullptr,16),primary,alternate,error))return false;
-            for(const auto &part:primary)selected.append({part,kind});for(const auto &part:alternate)selected.append({part,kind});return true;
-        };
-        if(!collect(bootBundle,ROM_MARKER_BOOT,m_settings.bootAddress,m_settings.bootBAddress,m_settings.bootEraseLength)||
-           !collect(application,ROM_MARKER_APP,m_settings.applicationAddress,m_settings.applicationBAddress,m_settings.applicationLength)||
-           !boot::FirmwareImage::validateMarkerSet(selected,error,application.binary)){failPreview(error);return;}
-    }
-    if(!confirmed&&m_settings.checkAppVersion){
-        QMap<QString,QString> expected;
-        if(m_settings.checkAppVersion)expected["appVersion"]=m_settings.expectedAppVersion;
-        QStringList mismatches;
-        if(!application.segments.isEmpty()){
-            QVector<boot::Segment> primary,alternate;
-            const auto base=m_settings.applicationAddress.toUInt(nullptr,16),b=m_settings.applicationBAddress.toUInt(nullptr,16),length=m_settings.applicationLength.toUInt(nullptr,16);
-            if(profile.isS32kV2()||!m_settings.applicationBAddress.isEmpty()){
-                if(!boot::FirmwareImage::planSlots(application,base,b,!m_settings.applicationBAddress.isEmpty(),length,primary,alternate,error)){failPreview(error);return;}
-            }else primary=application.segments;
-            for(const auto &candidate:{primary,alternate}){
-                if(candidate.isEmpty())continue;
-                boot::FirmwareImage selected=application;selected.segments=candidate;boot::t008::Plan plan;
-                if(!boot::t008::images(selected,driver,plan,error)){failPreview(error);return;}
-                QStringList differences;if(!boot::t008::compareFileVersions(plan,expected,differences,error)){failPreview(error);return;}
-                const QString slot=!m_settings.applicationBAddress.isEmpty()&&candidate.first().address>=b&&quint64(candidate.first().address)<quint64(b)+length?"App B":"App A";
-                for(const auto &difference:differences)mismatches.append(slot+" · "+difference);
-            }
-        }else{
-            boot::t008::Plan plan;
-            if(!boot::t008::compareFileVersions(plan,expected,mismatches,error)){failPreview(error);return;}
-        }
-        if(!mismatches.isEmpty()){
-            m_stagedApp=application;m_stagedDriver=driver;m_stagedBoot=bootBundle;m_stagedCalib=calibration;m_confirmationPending=true;const auto id=++m_confirmationId;
-            emit packageConfirmationRequested(id,QString("版本不一致或无法解析，请确认是否继续：\n")+mismatches.join("\n"));return;
-        }
-    }
     // The front-panel transport, bitrate, repeat and reconnect settings are
     // authoritative. Image/range and actual transport checks remain below.
     if(!m_settings.simulation&&!profile.keyLibrary.trimmed().isEmpty()){
@@ -431,6 +516,7 @@ void ChannelWorker::beginDownload(bool confirmed){
     }
     emit logMessage(QString("镜像快照 %1 B · SHA256 %2 · 配置 %3").arg(application.size).arg(QString::fromLatin1(application.sha256.toHex())).arg(profile.name));
     m_job.reset(new boot::FlashJob(*m_uds,profile,std::move(key)));
+    connect(m_job.get(),&boot::FlashJob::transferPlanned,this,&ChannelWorker::logMessage);
     connect(m_job.get(),&boot::FlashJob::notice,this,&ChannelWorker::logMessage);
     connect(m_job.get(),&boot::FlashJob::stepEvent,this,&ChannelWorker::logMessage);
     connect(m_job.get(),&boot::FlashJob::progress,this,[this](int value,const QString &step){
@@ -442,38 +528,42 @@ void ChannelWorker::beginDownload(bool confirmed){
     const QPointer<boot::FlashJob> job(m_job.get());
     auto start=[this,job,application=std::move(application),driver=std::move(driver),bootBundle=std::move(bootBundle),calibration=std::move(calibration)]{
         if(!m_running||!job||job.data()!=m_job.get()||!m_session||m_session->state()!=ConnectionState::Connected)return;
+        if(m_can && !m_settings.simulation){
+            if(!m_can->setDownloadErrorReception(true)){
+                failPreview("开启 CAN 错误帧接收失败 · "+m_can->lastErrorText());return;
+            }
+            m_canDownloadReception=true;
+        }
         QString why;if(!job->start(application,driver,bootBundle,calibration,why))failPreview(why);
     };
     if(m_settings.bus==Bus::Lin&&!m_settings.simulation){
-        const auto wake=m_lin->wakeUp();
+        const auto wake=m_lin->wakeUp(&m_wakeEarliestHeaderUs);
+        if(wake==LinWakeResult::Unsupported){failPreview("该 LIN 适配器不支持可确认的下载唤醒");return;}
         if(wake==LinWakeResult::Failed){failPreview("LIN 唤醒失败："+m_lin->lastErrorText());return;}
-        if(wake==LinWakeResult::Sent){
-            emit logMessage("已请求 LIN 唤醒；等待节点准备后开始下载。");
-            // API success is not a physical end-of-pulse confirmation. Qualify
-            // pulse-end -> first header on hardware before accepting this path.
-            // PreciseTimer cannot expire early; N_As and P2 start in the
-            // unchanged transport only after this preparation has completed.
-            QTimer::singleShot(120,Qt::PreciseTimer,this,std::move(start));return;
-        }
-        emit logMessage("当前适配器尚未确认自动唤醒能力；沿用原下载流程，节点需处于唤醒状态。");
+        m_wakeRequest=wake;
+        m_afterWake=std::move(start);
+        emit logMessage("已提交 LIN 唤醒，等待适配器回读。");
+        // Missing confirmation is a preparation failure, independent of UDS P2 and LIN N_As.
+        QTimer::singleShot(1000,Qt::PreciseTimer,this,[this,job]{
+            if(job && job.data()==m_job.get() && m_afterWake)failPreview("LIN 唤醒回读超时");
+        });
+        return;
     }
     start();
 }
-void ChannelWorker::confirmPackage(quint64 id,bool accepted){
-    if(!m_running||!m_confirmationPending||id!=m_confirmationId)return;
-    m_confirmationPending=false;
-    if(!accepted){m_stagedApp={};m_stagedDriver={};m_stagedBoot={};m_stagedCalib={};cancelTask();return;}
-    beginDownload(true);
-}
-
 bool ChannelWorker::createProtocol(const boot::FlashProfile &profile,QString &error,bool manual){
     if(!diagnosticMaster(error))return false;
-    if(!m_settings.simulation&&m_lin)m_lin->clearMsg();
+    if(!m_settings.simulation && m_lin && !clearLinQueue() && !manual){
+        error="LIN 接收队列清理失败："+m_lin->lastErrorText();return false;
+    }
     if(m_settings.bus==Bus::Lin){
         const auto nad=quint8(m_settings.nad.toUInt(nullptr,16));
         if(m_settings.simulation)m_ecu.reset(new boot::SimulatedLinEcu(nad,profile));
         const int slotMs=m_settings.linSlotMs>0?m_settings.linSlotMs:(m_settings.simulation?1:qMax(20,(150000+m_settings.bitrate-1)/m_settings.bitrate));
-        m_transport.reset(new boot::LinTransport(nad,slotMs,m_settings.linCrMs,[this](quint8 id,const QByteArray &data,QString &error){
+        const int downloadSlotMs = (!manual && !m_settings.simulation)
+            ? boot::LinTransport::physicalDownloadSlotMs(m_settings.bitrate)
+            : 0;
+        m_transport.reset(new boot::LinTransport(nad,slotMs,m_settings.linCrMs,[this,downloadSlotMs](quint8 id,const QByteArray &data,QString &error){
             if(m_ecu){
                 if(!m_ecu->write(id,data,error))return false;
                 if(id==0x3d){const auto frame=m_ecu->takeResponseFrame();if(!frame.isEmpty())m_transport->receiveFrame(id,frame);}
@@ -483,10 +573,21 @@ bool ChannelWorker::createProtocol(const boot::FlashProfile &profile,QString &er
             TLINMsg message={};message.FrameId=id;message.Length=8;message.ChecksumType=cstClassic;
             message.Direction=id==0x3c?dirPublisher:dirSubscriber;
             for(int i=0;i<8;++i)message.Data[i]=i<data.size()?BYTE(data[i]):BYTE(0xff);
-            if(!m_lin->sendRaw(message)){error=m_lin->lastErrorText();return false;}return true;
+            if(!m_lin->sendRaw(message)){error=m_lin->lastErrorText();return false;}
+            if(m_job && m_job->running() && id==0x3c && data.size()==8 && (quint8(data[1])>>4)<=1){
+                m_firstLinWrite=data;
+                m_firstLinStep=m_uds->activeDownloadStep();
+            }
+            // Read TX confirmation and RX results before the next shared bus slot when possible.
+            if(downloadSlotMs > 0 && !m_receivePump->isActive()){
+                const int bitrate=m_settings.bitrate;
+                m_receivePump->start((boot::LinTransport::diagnosticFrameBits*1000+bitrate-1)/bitrate);
+            }
+            return true;
         }));
+        if(downloadSlotMs > 0) m_transport->setDownloadSlot(downloadSlotMs);
         m_transport->requireTransmitConfirmation(!m_settings.simulation,m_settings.linAsMs);
-        connect(m_transport.get(),&boot::DiagnosticTransport::cancelled,this,[this]{if(m_ecu)m_ecu->clearWire();});
+        connect(m_transport.get(),&boot::DiagnosticTransport::cancelled,this,[this]{noteLinCancel("transportCancelled");if(m_ecu)m_ecu->clearWire();});
         connect(m_transport.get(),&boot::LinTransport::trace,this,[this](bool tx,quint8 id,const QByteArray &bytes){
             // A 0x3D header opens one receive event. Its eventual response or
             // no-response timeout is the only row shown for that event.
@@ -714,6 +815,9 @@ void ChannelWorker::beginManualDiagnostic(ChannelSettings settings,diag::Request
 }
 
 void ChannelWorker::cancelTask() {
+    restoreCanErrorReception();
+    if(m_running || m_manualBusy || m_scanning)noteLinCancel("cancelTask");
+    m_afterWake={};
     m_canStartAfterReconnect=false;
     if(m_settings.bus==Bus::Can&&(!m_canEchoes.isEmpty()||(m_uds&&m_uds->hasActiveRequest()&&m_udsWriteAttempted))){m_canUnresolved=true;m_recoveryCloseSucceeded=false;}
     if(m_signal)m_signal->stop();
@@ -721,12 +825,35 @@ void ChannelWorker::cancelTask() {
     if(m_manualBusy){if(m_uds)m_uds->cancel();m_manualBusy=false;emit diagnosticFinished(false,{},"诊断请求已取消或连接关闭");}
     if(m_scanning)stopScan("扫描已取消");
     if(!m_running)return;
-    ++m_confirmationId;m_confirmationPending=false;m_stagedApp={};m_stagedDriver={};m_stagedBoot={};m_stagedCalib={};
     if(m_job)m_job->cancel();
     m_repeat->stop();m_running=m_waiting=false;m_receive->setInterval(20);
     m_operations.release(OperationCoordinator::Task::Download);
     emit taskChanged(TaskState::Cancelled,m_progress,"下载已取消");
     emit logMessage("用户取消或连接关闭，下载任务已停止。");
+}
+bool ChannelWorker::observeDownloadWake(const TLINRcvMsg &message){
+    if(!m_afterWake)return false;
+    int readyMs=100;
+    if(m_wakeRequest==LinWakeResult::HeaderQueued){
+        if(message.Type!=mstStandard || message.TimeStamp<=m_wakeEarliestHeaderUs ||
+           message.hHw!=m_session->configuration().preferredHandle ||
+           message.FrameId!=0x7d || message.Direction!=dirSubscriber || message.Length!=8 ||
+           message.ChecksumType!=cstClassic)return false;
+        const auto flags=message.ErrorFlags;
+        const bool empty=flags==MSG_ERR_SLAVE_NOT_RESPONDING ||
+            (flags==(MSG_ERR_SLAVE_NOT_RESPONDING|MSG_ERR_TIMEOUT) && message.Checksum==0);
+        if(flags && !empty){failPreview("LIN 唤醒帧头回读错误");return false;}
+        // PLIN delivers the subscriber slot result after the break, sync and PID.
+    }else{
+        if(message.Type!=mstBusWakeUp)return false;
+        if(message.ErrorFlags){failPreview("LIN 唤醒事件错误");return false;}
+        // A local Vector wake event may timestamp the beginning of the pulse.
+        readyMs+=5;
+    }
+    auto start=std::move(m_afterWake);
+    m_afterWake={};
+    QTimer::singleShot(readyMs,Qt::PreciseTimer,this,std::move(start));
+    return true;
 }
 void ChannelWorker::receive() {
     m_receiveDrained=true;
@@ -737,35 +864,67 @@ void ChannelWorker::receive() {
       do {
         TLINRcvMsg messages[64]={};const auto n=m_lin->recvRaw(64,messages);
         const auto error=m_lin->lastErrorCode();
+        const auto reads=capturePlin(messages,n,TLINError(error),true);
         if(error!=errOK && error!=errRcvQueueEmpty) {
             const auto text=m_lin->lastErrorText();if(m_signal)m_signal->linkFailed(text);if(m_manualBusy){m_uds->cancel();m_manualBusy=false;emit diagnosticFinished(false,{},text);}if(m_running)failPreview(text);if(text!=m_receiveError){emit logMessage(text);m_receiveError=text;}break;
         }
         m_receiveError.clear();
         for(DWORD i=0;i<n;++i) {
-            const auto &m=messages[i];if(m.Type!=mstStandard){
+            const auto &m=messages[i];
+            const bool wakeReceipt=observeDownloadWake(m);
+            if(m.Type!=mstStandard){
                 if(m.Type>=mstOverrun){++m_scanErrors;emit logMessage("LIN 接收队列溢出。");if(m_signal)m_signal->linkFailed("LIN 接收队列溢出");if(m_running)failPreview("LIN 接收队列溢出");}continue;
             }
             const bool timeout=m.ErrorFlags&MSG_ERR_TIMEOUT;
             const bool noData=m.ErrorFlags&MSG_ERR_SLAVE_NOT_RESPONDING;
             const bool subscriber=m.Direction==dirSubscriber||m.Direction==dirSubscriberAutoLength;
-            const bool absent=subscriber&&m.ErrorFlags==MSG_ERR_SLAVE_NOT_RESPONDING;
-            // PLIN TIMEOUT means incomplete data/checksum; Checksum is a byte
-            // count, while Length remains the expected response length.
-            const int dataLength=timeout?qMin(int(m.Checksum),8):noData?0:qMin(int(m.Length),8);
             const auto frameId=quint8(m.FrameId&0x3f);
-            const bool malformedLength=m.Length<1||m.Length>8||(frameId==0x3c&&m.Length!=8);
+            // Fixed-length PLIN subscribers report the received byte count in Checksum on TIMEOUT.
+            const bool peakResponseHeader = m.Direction == dirSubscriber && frameId == 0x3d && m.Length == 8
+                && m.ChecksumType == cstClassic && m.Checksum == 0
+                && m_session->configuration().hardwareKey.startsWith(QLatin1String("lin:"));
+            const bool emptyPeakSlot = peakResponseHeader && m.ErrorFlags==(MSG_ERR_SLAVE_NOT_RESPONDING | MSG_ERR_TIMEOUT);
+            const bool publisherReadback=frameId==0x3c && m.Direction==dirPublisher && m.Length==8;
+            if(publisherReadback && !m_firstLinWrite.isEmpty() &&
+               QByteArray(reinterpret_cast<const char*>(m.Data),8)==m_firstLinWrite &&
+               (!timeout || m.Checksum>=8)){
+                if(m_job)m_job->confirmRequestStart(m_firstLinStep);
+                m_firstLinWrite.clear();
+            }
+            const bool inDownload=m_job && m_job->running();
+            const bool hasStep=inDownload && m_job->ownsWireStep();
+            const bool emptyVendorSlot=hasStep && m_lin->isEmptySlot(int(i));
+            // In an owned 0x3D slot PLIN TIMEOUT reports how many bytes arrived.
+            const bool zeroByteTimeout=hasStep && m_peakClockDomain && m.Direction==dirSubscriber && m.Checksum==0
+                && (m.ErrorFlags==MSG_ERR_TIMEOUT || m.ErrorFlags==(MSG_ERR_TIMEOUT|MSG_ERR_SLAVE_NOT_RESPONDING));
+            const bool absent = zeroByteTimeout || emptyVendorSlot || (subscriber && m.ErrorFlags == MSG_ERR_SLAVE_NOT_RESPONDING)
+                || (emptyPeakSlot && (wakeReceipt || hasStep || (m_uds && m_uds->hasActiveRequest())));
+            // Length remains the expected size when TIMEOUT is set.
+            const int dataLength=timeout?qMin(int(m.Checksum),8):noData?0:qMin(int(m.Length),8);
+            const bool malformedLength=m.Length<1||m.Length>8||((frameId==0x3c || (hasStep && frameId==0x3d)) && m.Length!=8);
             const bool bad=(m.ErrorFlags!=0&&!absent)||(!m.ErrorFlags&&malformedLength);
             const bool valid=!m.ErrorFlags&&!malformedLength;
             // Only a publisher's full diagnostic frame can confirm our write.
-            // Matching payload errors still fail the existing pending request.
-            if(m_transport&&frameId==0x3c&&m.Direction==dirPublisher&&m.Length==8)
+            const bool discard=inDownload && bad;
+            QString frameDetail;
+            if(discard){
+                frameDetail=QString("LIN ID 0x%1 · ErrorFlags 0x%2 · length %3").arg(frameId,2,16,QChar('0')).arg(m.ErrorFlags,0,16).arg(dataLength);
+                if(m_peakClockDomain && (m.ErrorFlags & MSG_ERR_GND_SHORT))frameDetail+=QStringLiteral(" · PEAK 逐帧报告对 GND 短路");
+                if(m_peakClockDomain && (m.ErrorFlags & MSG_ERR_VBAT_SHORT))frameDetail+=QStringLiteral(" · PEAK 逐帧报告对 VBAT 短路");
+                if(m_lin->isWireError(int(i),m))m_job->handleWireError(frameDetail);
+                else m_job->stopForLinkFault(frameDetail+QStringLiteral(" · 通道或适配器事件"));
+            }
+            if(!discard && m_transport && publisherReadback)
                 m_transport->confirmTransmitted(QByteArray(reinterpret_cast<const char*>(m.Data),8),valid);
-            if(m_transport)m_transport->receiveFrame(m.FrameId&0x3f,QByteArray(reinterpret_cast<const char*>(m.Data),dataLength),absent,bad);
+            if(!discard && m_transport && !wakeReceipt)m_transport->receiveFrame(m.FrameId&0x3f,QByteArray(reinterpret_cast<const char*>(m.Data),dataLength),absent,bad);
             FrameRecord record;stampFrame(record);record.channel=m_settings.softwareId;
             record.bus=signal::Bus::Lin;record.id=m.FrameId&0x3f;record.typed=true;
             record.payload=QByteArray(reinterpret_cast<const char*>(m.Data),dataLength);
             record.hardwareUs=m.TimeStamp;record.checksum=(timeout||noData)?-1:m.Checksum;record.classicChecksum=m.ChecksumType==cstClassic;
-            record.errorFlags=m.ErrorFlags;record.noResponse=absent;
+            if(!reads.isEmpty()){record.peakRead=reads.at(int(i));record.peakClockDomain=record.peakRead->clockDomain;}
+            // A queued slot may be read after its UDS request finished. Its monitor
+            // result depends on the wire record, not on the current transport state.
+            record.errorFlags=m.ErrorFlags;record.noResponse=absent || (emptyPeakSlot && record.peakClockDomain);
             const bool diagnosticTransmitFrame=frameId==0x3c&&!(m_signal&&m_signal->running());
             const bool transmitReadback=valid&&m.Direction==dirPublisher&&((m_signal&&m_signal->running())?m_signal->publishesLin(frameId):frameId==0x3c);
             signal::BusFrameEvent event;event.bus=signal::Bus::Lin;event.id=frameId;event.bytes=QByteArray(reinterpret_cast<const char*>(m.Data),dataLength);
@@ -776,8 +935,9 @@ void ChannelWorker::receive() {
             record.echo=transmitReadback;
             record.length=dataLength;
             if(valid||timeout)record.data=QString::fromLatin1(record.payload.toHex(' ')).toUpper();
-            record.status=transmitReadback&&valid?"发送回读":(absent?"无从节点响应":(bad?QString("LIN 错误 0x%1").arg(m.ErrorFlags,0,16):"有效响应"));
-            record.error=bad;record.warning=absent;
+            record.status=transmitReadback&&valid?"发送回读":(record.noResponse?"无从节点响应":(bad?QString("LIN 错误 0x%1").arg(m.ErrorFlags,0,16):"有效响应"));
+            if(!frameDetail.isEmpty())record.status=frameDetail;
+            record.error=bad && !record.noResponse;record.warning=record.noResponse;
             // A scheduled publisher has no separate software TX record. Its
             // hardware echo is the transmission record, not a duplicate RxD.
             // Diagnostic requests remain TxPending events; the actual valid bus
@@ -789,9 +949,10 @@ void ChannelWorker::receive() {
       }while(budget.nsecsElapsed()<2000000);
     } else if(m_can) {
       {
-        TPCANMsg messages[64]={};TPCANTimestamp stamps[64]={};QElapsedTimer readTimer;if(m_traceEnabled)readTimer.start();const auto n=m_can->recvRaw(64,messages,stamps);
+        TPCANMsg messages[64]={};TPCANTimestamp stamps[64]={};QElapsedTimer readTimer;if(m_traceEnabled)readTimer.start();bool tail=false;const auto n=m_can->recvRawWithTail(64,messages,stamps,tail);
         const qint64 readDurationUs=m_traceEnabled?readTimer.nsecsElapsed()/1000:-1;
         const qint64 readEndUs=m_traceEnabled?captureTimeUs():-1;
+        const auto reads=capturePcan(messages,stamps,n,tail,m_can->lastErrorCode());
         // Avoid synchronous trace writes for routine empty polls while retaining
         // slow empty reads that can explain gaps before the next received frame.
         if(m_traceEnabled&&n==0&&readDurationUs>=10000){TraceTiming timing;timing.hardwareOperation="CAN_READ_EMPTY_SLOW";timing.hardwareDurationUs=readDurationUs;if(!traceRecord("PROFILE",0,0,{},false,timing))return;}
@@ -838,7 +999,9 @@ void ChannelWorker::receive() {
             event.hardwareUs=(quint64(stamps[i].millis_overflow)<<32)*1000+quint64(stamps[i].millis)*1000+stamps[i].micros;
             event.arrivalUs=captureTimeUs();event.detail=event.valid?"CAN 总线帧":"CAN 状态/错误/非经典数据帧";events.append(event);
             int echoIndex=-1;
-            if(echo)for(int k=0;k<m_canEchoes.size();++k){const auto &pending=m_canEchoes[k];
+            const bool downloadWireError=!batchFault && m_job && m_job->running()
+                && frame.error && m_can->isWireError(int(i),m);
+            if(echo && !downloadWireError)for(int k=0;k<m_canEchoes.size();++k){const auto &pending=m_canEchoes[k];
                 if(pending.frame.id==frame.id&&pending.frame.extended==frame.extended&&pending.frame.data==frame.data){echoIndex=k;break;}
             }
             if(echoIndex>=0&&(echoIndex>0||!m_session||m_canEchoes[echoIndex].generation!=m_session->generation())){
@@ -850,8 +1013,22 @@ void ChannelWorker::receive() {
             if(echoIndex>=0)timing.sendCallUs=m_canEchoes[echoIndex].sendCallUs;
             if(!traceRecord(echo?"TX echo":"RX",m.ID,m.LEN,frame.data,event.valid,timing))return;
             if(frame.error&&!supported&&m_signal)m_signal->linkFailed(event.detail);
-            if(echo){
-                if(echoIndex>=0){const auto pending=m_canEchoes[echoIndex];m_canEchoes.removeAt(echoIndex);if(!batchFault&&pending.owner)pending.owner->confirmTransmitted(pending.token);}
+            if(downloadWireError){
+                if(m_job->stopsOnWireError() && (!m_canEchoes.isEmpty() || (m_uds->hasActiveRequest() && m_udsWriteAttempted))){
+                    m_canUnresolved=true;m_recoveryCloseSucceeded=false;
+                }
+                m_job->handleWireError(QString("CAN · ID 0x%1 · type 0x%2").arg(m.ID,0,16).arg(m.MSGTYPE,0,16));
+            }else if(echo){
+                if(echoIndex>=0 && !event.valid && m_job && m_job->running()){
+                    m_canTransport->linkFailed("CAN transmit confirmation contained invalid controller or frame metadata");
+                }else if(echoIndex>=0){
+                    const auto pending=m_canEchoes.takeAt(echoIndex);
+                    if(!batchFault && pending.owner){
+                        if(event.valid && m_job && m_job->running() && !frame.data.isEmpty() && (quint8(frame.data[0])>>4)<=1)
+                            m_job->confirmRequestStart(m_uds->activeDownloadStep());
+                        pending.owner->confirmTransmitted(pending.token);
+                    }
+                }
             }else if(!batchFault&&m_canTransport){
                 if(frame.error)m_canTransport->linkFailed("CAN 总线错误或状态帧");
                 else m_canTransport->receiveFrame(frame);
@@ -859,6 +1036,7 @@ void ChannelWorker::receive() {
             FrameRecord r;stampFrame(r);
             r.typed=true;r.id=m.ID;r.extended=frame.extended;r.fd=frame.fd;r.rtr=frame.rtr;r.payload=frame.data;
             r.echo=echo;r.hardwareUs=event.hardwareUs;r.error=frame.error||frame.fd||m.LEN>8;r.errorFlags=m.MSGTYPE;
+            if(!reads.isEmpty()){r.peakRead=reads.at(int(i));r.peakClockDomain=r.peakRead->clockDomain;}
             r.channel=m_settings.softwareId;r.direction=echo?"TX ECHO":"RX";r.identifier=QString("0x%1").arg(m.ID,0,16).toUpper();
             r.length=m.LEN;r.data=QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(m.DATA),qMin(int(m.LEN),8)).toHex(' ')).toUpper();
             r.status=frame.fd?"当前经典 CAN 接口无法完整采集 CAN FD":(m.MSGTYPE&PCAN_MESSAGE_STATUS)?"硬件状态":"CAN";r.hardwareStatus=bool(m.MSGTYPE&PCAN_MESSAGE_STATUS);r.warning=m.MSGTYPE&PCAN_MESSAGE_STATUS;batch.append(r);
@@ -871,6 +1049,9 @@ void ChannelWorker::receive() {
     if(!batch.isEmpty())publishFrames(batch);
     if(!events.isEmpty()){if(m_signal&&!m_canBlocked)m_signal->observe(events);emit busEvents(events);}
     if(!m_receiveDrained){if(!m_receivePump->isActive())m_receivePump->start(0);}
+    else if(m_running&&m_lin&&m_transport&&m_transport->awaitingDownloadTransmit()){
+        if(!m_receivePump->isActive())m_receivePump->start(1);
+    }
     else if(!m_canNotifier&&!m_canEchoes.isEmpty()&&m_canTransport&&m_canTransport->busy()){
         if(!m_receivePump->isActive())m_receivePump->start(1);
     }
@@ -882,7 +1063,7 @@ void ChannelWorker::startHeaderScan() {
         emit logMessage("扫描需要处于活动状态的真实 LIN 主机连接。"+detail);emit commandFinished();return;
     }
     QString error;if(!diagnosticMaster(error)){emit logMessage(error);emit commandFinished();return;}
-    clearProtocol();m_operations.acquire(OperationCoordinator::Task::Scan);m_lin->clearMsg();m_scanning=true;m_scanId=0;m_scanSent=m_scanEvents=m_scanResponses=m_scanErrors=0;
+    clearProtocol();m_operations.acquire(OperationCoordinator::Task::Scan);clearLinQueue();m_scanning=true;m_scanId=0;m_scanSent=m_scanEvents=m_scanResponses=m_scanErrors=0;
     m_scan->setInterval(qMax(100,2000000/m_settings.bitrate));
     emit scanChanged(true,"扫描 00–3B、3D · 仅帧头");emit logMessage("开始帧头扫描；不发送控制数据或 UDS 请求。");
     m_scan->start();scanTick();emit commandFinished();

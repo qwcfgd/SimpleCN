@@ -1,3 +1,4 @@
+#include "protocol/PagePackage.h"
 #include "ChannelViewModel.h"
 #include <QDir>
 #include <QSaveFile>
@@ -17,10 +18,11 @@ ChannelViewModel::ChannelViewModel(ChannelSettings settings,QObject *parent,Chan
     connect(m_signals,&SignalTransmitViewModel::scheduleRequested,m_model,&ChannelModel::signalScheduleRequested);
     connect(m_model,&ChannelModel::signalStatus,m_signals,&SignalTransmitViewModel::applyStatus);
     connect(m_model,&ChannelModel::busEvents,m_signals,&SignalTransmitViewModel::receive);
+    connect(m_model,&ChannelModel::peakReads,&m_frames,&FrameTableModel::appendPeakReads);
     connect(m_model,&ChannelModel::observedFrames,m_signals,&SignalTransmitViewModel::observeFrames);
     connect(&m_frames,&FrameTableModel::cleared,m_signals,&SignalTransmitViewModel::clearTrace);
     const auto updateMonitorNames=[this]{
-        m_frames.setDatabase(m_signals->database());
+        m_frames.setDatabase(m_signals->database(),m_signals->working().canDefinitions);
         m_frames.setCustomNames(m_signals->database()->bus,m_signals->monitorCustomNames());
     };
     connect(m_signals,&SignalTransmitViewModel::structureChanged,this,updateMonitorNames);
@@ -70,7 +72,7 @@ ChannelViewModel::ChannelViewModel(ChannelSettings settings,QObject *parent,Chan
     connect(m_model,&ChannelModel::taskChanged,this,[this](TaskState state,int,QString){if(state!=TaskState::Running)flushMonitorFrames();});
     connect(m_model,&ChannelModel::signalStatus,this,[this](signal::RunStatus status){if(!signal::active(status.state)&&!status.cleanupPending)flushMonitorFrames();});
     connect(m_model,&ChannelModel::logMessage,this,&ChannelViewModel::log);
-    connect(m_model,&ChannelModel::packageConfirmationRequested,this,&ChannelViewModel::packageConfirmationRequested);
+    connect(m_model,&ChannelModel::downloadPreflightFailed,this,&ChannelViewModel::downloadPreflightFailed);
     connect(m_model,&ChannelModel::taskChanged,this,[this](TaskState state,int progress,QString text){
         m_downloadStartBlocked=false;
         m_task=state;m_progress=progress;m_taskText=std::move(text);emit changed();
@@ -231,7 +233,6 @@ void ChannelViewModel::start(){
     }
     m_downloadStartBlocked=false;m_error.clear();m_pending=true;m_model->previewRequested(m_settings);emit changed();
 }
-void ChannelViewModel::confirmPackage(quint64 id,bool accepted){m_model->packageConfirmationReply(id,accepted);}
 void ChannelViewModel::cancel(){
     if(m_signals->running())m_signals->stop();
     if(m_repeatActive){m_repeatActive=false;m_diagnosticRepeatTimer.stop();m_diagnosticResult+="\n自动重发已停止";log("自动重发已停止");}
@@ -244,33 +245,10 @@ void ChannelViewModel::log(const QString &text){
     m_logs.append(line);while(m_logs.size()>ChannelPageInitialValues::logCapacity)m_logs.removeFirst();emit logAdded(line);
 }
 void ChannelViewModel::clearLogs(){m_logs.clear();emit logsCleared();}
-namespace {
-void adaptFreshT010(host::ChannelSettings &s){
-    if(!s.defaultMemoryLayout||s.flashPath.isEmpty()||s.applicationPath.isEmpty())return;
-    const auto number=[](const QString &v){return v.toUInt(nullptr,16);};
-    if(number(s.flashAddress)!=0x20001400||number(s.applicationAddress)!=0x1a000||number(s.applicationLength)!=0x4d000||!s.applicationBAddress.isEmpty()||
-       number(s.bootAddress)!=0x5000||number(s.bootEraseLength)!=0x14000||number(s.bootBAddress)!=0x68000||number(s.calibAddress)!=0x7e000||number(s.calibLength)!=0x1000)return;
-    boot::FirmwareImage driver,app;boot::FlashProfile profile;QString error;
-    if(!boot::FlashProfile::fromJson(s.downloadProfile,profile,error)||profile.target!="generic")return;
-    if(!boot::FirmwareImage::load(s.flashPath,0x20001400,driver,error)||!boot::t008::validateCurrentDriver(driver,true,error,11)||
-       !boot::FirmwareImage::loadTarget(s.applicationPath,0x1a000,0x4b000,true,0x30000,app,error))return;
-    QVector<boot::Segment> primary,alternate;
-    if(!boot::FirmwareImage::planSlots(app,0x1a000,0x4b000,true,0x30000,primary,alternate,error))return;
-    for(const auto &parts:{primary,alternate}){
-        if(parts.isEmpty())continue;
-        boot::FirmwareImage selected;selected.segments=parts;boot::t008::Plan plan;
-        const auto base=parts.first().address;
-        if(!parts.first().data.startsWith("T010APP1")||!boot::t008::completeApplication(selected,base,0x30000,true,base==0x4b000?1:0,plan,error,app.binary))return;
-    }
-    profile.target="s32k144-t010-v2";
-    s.downloadProfile=profile.toJson();s.applicationLength="00030000";s.applicationBAddress="0004B000";s.bootBAddress.clear();
-}
-}
 bool ChannelViewModel::chooseImage(bool flash,const QString &path) {
     if(path.isEmpty() || busy())return false;
     if(!imageReady(path)){m_error="镜像必须是可读取的非空 BIN / HEX 文件。";log(m_error);emit changed();return false;}
     auto s=m_settings;if(flash)s.flashPath=QFileInfo(path).absoluteFilePath();else s.applicationPath=QFileInfo(path).absoluteFilePath();
-    adaptFreshT010(s);
     return setSettings(s);
 }
 QStringList ChannelViewModel::imageCandidates(const QString &path) {
@@ -289,21 +267,20 @@ bool ChannelViewModel::exportLogs(const QString &path,QString &error) const {
 bool ChannelViewModel::flashProfile(boot::FlashProfile &profile,QString &error) const {
     return boot::FlashProfile::fromJson(m_settings.downloadProfile,profile,error);
 }
-bool ChannelViewModel::exportFrames(const QString &path,const FrameBatch &snapshot,QString &error)const{
-    return TraceExporter::write(path,snapshot,error);
+bool ChannelViewModel::exportFrames(const QString &path,const FrameBatch &snapshot,QString &error,const PeakReadBatch &raw)const{
+    return TraceExporter::write(path,snapshot,error,{},raw);
 }
 bool ChannelViewModel::inspectDownloadFile(const QString &path,QString &suggestedRole,QString &error)const{
     suggestedRole.clear();error.clear();boot::FirmwareImage image;
     if(!boot::FirmwareImage::load(path,0x5000,image,error))return false;
-    const auto kind=boot::FirmwareImage::identify(image);
-    if(kind==boot::FirmwareImage::Kind::Unknown&&boot::FirmwareImage::hasCurrentMarker(image)){error="Invalid ROM marker, length or CRC64";return false;}
+    quint32 kind=0;
+    QVector<boot::Segment> members;
+    if(!boot::page::inspect(image,kind,members,error))return false;
     switch(kind){
-    case boot::FirmwareImage::Kind::Driver:suggestedRole="driver";break;
-    case boot::FirmwareImage::Kind::Application:suggestedRole="app";break;
-    case boot::FirmwareImage::Kind::Calibration:suggestedRole="calib";break;
-    case boot::FirmwareImage::Kind::BootBundle:
-    case boot::FirmwareImage::Kind::IncompleteBoot:suggestedRole="boot";break;
-    default:break; // An unknown file still needs the user's existing role dialog.
+    case ROM_MARKER_DRIVER:suggestedRole="driver";break;
+    case ROM_MARKER_APP:suggestedRole="app";break;
+    case ROM_MARKER_CAL:suggestedRole="calib";break;
+    case ROM_MARKER_BOOT:suggestedRole="boot";break;
     }
     return true;
 }
@@ -317,7 +294,6 @@ bool ChannelViewModel::updateDownloadFiles(const QJsonArray &files,QString &erro
         if(role=="driver")next.flashPath=row.value("path").toString();
         else if(role=="app")next.applicationPath=row.value("path").toString();
     }
-    adaptFreshT010(next);
     if(setSettings(next))return true;
     error=m_error;return false;
 }

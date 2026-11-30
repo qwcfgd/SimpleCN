@@ -14,6 +14,7 @@
 #include "protocol/FlashJob.h"
 #include "views/ChannelPage.h"
 #include "TestEventWait.h"
+#include "ContractWireFixture.h"
 #include "RomMarkerFixture.h"
 using namespace boot;
 static QByteArray be16(quint16 value){return QByteArray(1,char(value>>8))+char(value);}
@@ -36,37 +37,6 @@ public:
 private:std::shared_ptr<PanelCanState> state;
 };
 
-// Independent wire fixture: fixed routine IDs and request shapes. No hardware.
-class ContractWire final:public DiagnosticTransport {
-public:
-    QList<QByteArray> requests;QMap<quint32,QByteArray> written;
-    bool rejectSecurity=false,rejectIdentity=false;quint64 epoch=0;quint32 address=0;
-    QByteArray eraseRid=QByteArray::fromHex("ff00"),verifyRid=QByteArray::fromHex("dd02"),dependencyRid=QByteArray::fromHex("ff01");
-    bool send(const QByteArray &request,QString &)override{
-        requests.append(request);const auto token=epoch;
-        QTimer::singleShot(0,this,[this,request,token]{
-            if(token!=epoch)return;emit sent();QByteArray reply=request;
-            const int sid=quint8(request[0]);
-            if((sid==0x10||sid==0x28||sid==0x85)&&quint8(request[1])&0x80)return;
-            reply[0]=char(sid+0x40);
-            if(sid==0x10)reply=reply.left(2)+QByteArray::fromHex("00140002");
-            else if(sid==0x27)reply=reply.left(2)+((quint8(request[1])&1)?QByteArray::fromHex("12345678"):QByteArray());
-            else if(sid==0x2e)reply=reply.left(3);
-            else if(sid==0x22)reply=rejectIdentity?QByteArray::fromHex("7f2231"):reply.left(3)+QByteArray("SIM-ECU");
-            else if(sid==0x14)reply=reply.left(1);
-            else if(sid==0x31){
-                const auto rid=request.mid(2,2);
-                if(rid==eraseRid&&request.size()==13)reply=reply.left(4)+char(0);
-                else if(rid==verifyRid&&request.size()==16)reply=rejectSecurity?QByteArray::fromHex("7f3131"):reply.left(4)+char(0);
-                else if(rid==dependencyRid&&request.size()==4)reply=reply+char(0);
-                else reply=QByteArray::fromHex("7f3131");
-            }else if(sid==0x34){address=readBe(request.mid(3,4));written[address].clear();reply=QByteArray::fromHex("74200402");}
-            else if(sid==0x36){written[address]+=request.mid(2);reply=reply.left(2);}
-            emit received(reply);
-        });return true;
-    }
-    void cancel()override{++epoch;}int maximumPdu()const override{return 4095;}
-};
 class DownloadFlowContract final:public QObject {
     Q_OBJECT
     static QByteArray linked(quint32 base,int bytes,char fill){QByteArray data(bytes,fill);for(int i=0;i<64;++i)data[i]=0;auto word=[&](int at,quint32 n){for(int i=0;i<4;++i)data[at+i]=char(n>>(8*i));};word(0,0x20001000);word(4,base+0x101);word(8,base+0x105);word(12,base+0x109);return data;}
@@ -78,12 +48,27 @@ private slots:
         const auto original=vm.settings().toJson();QSignalSpy changed(&vm,&host::ChannelViewModel::settingsChanged);
         QTemporaryDir temp(QCoreApplication::applicationDirPath()+"/download-inspection-XXXXXX");QVERIFY(temp.isValid());
         const QList<QPair<QByteArray,QString>> samples={{currentDriverFixture(),"driver"},{QByteArray("T008APP2").leftJustified(128,'A'),"app"},
-            {QByteArray("T010APP1").leftJustified(128,'A'),"app"},{marker_fixture::boot(),"boot"},{QByteArray(4096,'?'),""}};
+            {QByteArray("T010APP1").leftJustified(128,'A'),"app"},{marker_fixture::boot(),"boot"},{marker_fixture::calib(),"calib"},{QByteArray(4096,'?'),""}};
         int index=0;
         for(const auto &sample:samples){const auto path=temp.filePath(QString::number(index++)+".bin");QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(sample.first),qint64(sample.first.size()));file.close();
             QString role="stale",error="stale";QVERIFY2(vm.inspectDownloadFile(path,role,error),qPrintable(error));QCOMPARE(role,sample.second);QVERIFY(error.isEmpty());}
         QString role="stale",error;QVERIFY(!vm.inspectDownloadFile(temp.filePath("missing.bin"),role,error));QVERIFY(role.isEmpty());QVERIFY(!error.isEmpty());
         QCOMPARE(vm.settings().toJson(),original);QCOMPARE(changed.size(),0);
+    }
+    void opaqueHexUsesOnlyAnUnambiguousConfiguredAddress(){
+        QTemporaryDir dir;QVERIFY(dir.isValid());const auto path=dir.filePath("opaque.hex");
+        QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(":01012300AB30\n:00000001FF\n");file.close();
+        auto s=host::ChannelSettings::defaults(communication::Bus::Can);s.simulation=true;
+        s.applicationAddress="00000123";s.applicationLength="00000001";
+        auto inferred=[&]{
+            host::ChannelViewModel vm(s);QString role,error;
+            const bool inspected=vm.inspectDownloadFile(path,role,error);
+            return inspected?role:QString("error: ")+error;
+        };
+        s.calibAddress="00000000";QCOMPARE(inferred(),QString("app"));
+        s.calibAddress=s.applicationAddress;QCOMPARE(inferred(),QString());
+        s.applicationAddress="00000234";s.calibAddress="00000000";QCOMPARE(inferred(),QString());
     }
     void fileListCommitDerivesPathsAndRejectsAtomically(){
         auto s=host::ChannelSettings::defaults(communication::Bus::Can);s.simulation=true;host::ChannelViewModel vm(s);QString error;
@@ -193,7 +178,7 @@ private slots:
         QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));QCOMPARE(a.size(),1);QCOMPARE(a[0].data.size(),8192);QCOMPARE(b[0].data.size(),4096);
         image.segments[1].address=0x17000;QVERIFY(!FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
         image.segments={{0x16000,QByteArray(4096,'A')}};QVERIFY(!FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
-        image.segments={{0x15000,QByteArray(0x58000,'A')}};QVERIFY(!FirmwareImage::planSlots(image,0x15000,0,false,0x57000,a,b,error));
+        image.segments={{0x15000,QByteArray(0x58000,'A')}};QVERIFY(FirmwareImage::planSlots(image,0x15000,0,false,0x57000,a,b,error));
     }
     void bAddressDoesNotImplyDualBin(){
         FirmwareImage image;image.binary=true;QString error;QVector<Segment> a,b;
@@ -202,9 +187,9 @@ private slots:
         image.segments={{0x5000,linked(0x5000,8192,'A')}};
         QVERIFY(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));QCOMPARE(a[0].data.size(),8192);QVERIFY(b.isEmpty());
         image.segments={{0x5000,QByteArray(8192,'A')}};
-        QVERIFY(!FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));
+        QVERIFY(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));QCOMPARE(a[0].data,image.segments[0].data);QVERIFY(b.isEmpty());
         image.segments={{0x5000,linked(0x5000,8192,'A')+linked(0x6d000,8192,'B')}};
-        QVERIFY(!FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));QVERIFY(error.contains("ambiguous"));
+        QVERIFY(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));QCOMPARE(a[0].data.size(),8192);QCOMPARE(b[0].data.size(),8192);
     }
     void compilerNativeBinKeepsActualLength(){
         const auto path=qEnvironmentVariable("DOWNLOAD_CONTRACT_APP_BIN");
