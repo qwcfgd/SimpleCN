@@ -5,8 +5,11 @@
 
 namespace boot::page {
 namespace {
-constexpr int Page=4096;
-constexpr int DriverPrefix=1024;
+constexpr int LegacyPrefix=4096;
+constexpr int PackagePrefixes[]={1024,2048,LegacyPrefix,8192,16384};
+constexpr int LegacyDriverPrefix=1024;
+constexpr int BmsCalibPayloadBytes=4096;
+constexpr int BmsAppPageBytes=2048;
 constexpr int PageMarker=ROM_MARKER_APP_OFFSET;
 constexpr int MarkerBytes=ROM_MARKER_BYTES;
 
@@ -14,12 +17,13 @@ struct Candidate {
     int offset;
     int length;
     int marker;
+    int prefix;
     quint32 kind;
 };
 
 bool reject(QString &error, const QString &why)
 {
-    error=QStringLiteral("S32K144 package · ")+why;
+    error=QStringLiteral("ROM package · ")+why;
     return false;
 }
 
@@ -55,15 +59,22 @@ bool legacyAt(const QByteArray &data, int at)
 QVector<Candidate> candidates(const QByteArray &data, int start)
 {
     QVector<Candidate> result;
-    const auto add=[&](int marker, int bodyStart, bool driver){
+    const auto add=[&](int marker, int prefix, quint32 requiredKind){
+        if(marker<start || marker>data.size()-MarkerBytes)return;
         const auto kind=roleAt(data,marker);
-        if(!kind || driver!=(kind==ROM_MARKER_DRIVER))return;
+        if(requiredKind ? kind!=requiredKind : !kind || kind==ROM_MARKER_DRIVER)return;
         const int length=lengthAt(data,marker);
-        if(length<=bodyStart || length>data.size()-start)return;
-        result.append({start,length,marker,kind});
+        if(length<=prefix || length>data.size()-start)return;
+        result.append({start,length,marker,prefix,kind});
     };
-    add(start,DriverPrefix,true);
-    add(start+PageMarker,Page,false);
+    for(const int prefix:PackagePrefixes){
+        if(prefix>=data.size()-start)break;
+        // Driver always leads with the tag. The deployed 4 KiB format for
+        // the other roles keeps 0xC00; their other sizes use the final 64 bytes.
+        add(start,prefix,ROM_MARKER_DRIVER);
+        const int marker=prefix==LegacyPrefix?PageMarker:prefix-MarkerBytes;
+        add(start+marker,prefix,0u);
+    }
     return result;
 }
 
@@ -73,24 +84,19 @@ bool compatiblePair(const Candidate &first, const Candidate &second)
         (first.kind==ROM_MARKER_APP || first.kind==ROM_MARKER_BOOT);
 }
 
-QVector<Candidate> membersIn(const QByteArray &data)
+QVector<QVector<Candidate>> arrangements(const QByteArray &data, bool single)
 {
-    QVector<Candidate> found;
+    QVector<QVector<Candidate>> groups;
     for(const auto &first:candidates(data,0)){
-        QVector<Candidate> group;
-        if(first.length==data.size())group={first};
-        else{
+        if(first.length==data.size())groups.append(QVector<Candidate>{first});
+        else if(!single){
             for(const auto &second:candidates(data,first.length)){
-                if(!compatiblePair(first,second) || first.length+second.length!=data.size())continue;
-                if(!group.isEmpty())return {};
-                group={first,second};
+                if(compatiblePair(first,second) && first.length+second.length==data.size())
+                    groups.append(QVector<Candidate>{first,second});
             }
         }
-        if(group.isEmpty())continue;
-        if(!found.isEmpty())return {};
-        found=group;
     }
-    return found;
+    return groups;
 }
 
 bool versionChar(char ch)
@@ -107,6 +113,8 @@ bool validate(const QByteArray &data, const Candidate &c, RomMarker &marker, QSt
         if(details)details->issue=issue;
         return reject(error,why);
     };
+    const bool bms=memcmp(raw,ROM_MARKER_BMS_PROJECT,ROM_MARKER_PROJECT_BYTES)==0;
+    if(details && bms)details->bmsProduct=true;
     const int decoded=RomMarker_Decode(raw,&marker);
     if(decoded==ROM_MARKER_FOREIGN_PROJECT){
         const QByteArray actual(tag,ROM_MARKER_PROJECT_BYTES);
@@ -124,8 +132,7 @@ bool validate(const QByteArray &data, const Candidate &c, RomMarker &marker, QSt
             details->milestoneMissing=known&&!std::all_of(tag+17,tag+20,versionChar);
         }
         return failure(known?PackageIssue::ProjectConflict:PackageIssue::ProjectUnknown,
-            QStringLiteral("Project keyword %1, expected %2")
-                .arg(project,QString::fromLatin1(ROM_MARKER_PROJECT_KEYWORD)));
+            QStringLiteral("Unsupported project keyword %1").arg(project));
     }
     if(!versionChar(tag[16]))return failure(PackageIssue::HardwareUnknown,"Invalid marker version");
     if(!std::all_of(tag+17,tag+20,versionChar))
@@ -141,16 +148,43 @@ bool validate(const QByteArray &data, const Candidate &c, RomMarker &marker, QSt
     for(int i=4;i<8;++i){
         if(RomMarker_Hex(marker.version[i])<0)return reject(error,"Invalid marker version");
     }
-    const int prefix=c.kind==ROM_MARKER_DRIVER?DriverPrefix:Page;
-    const int begin=c.offset+prefix;
+    const int begin=c.offset+c.prefix;
     const int end=c.offset+c.length;
+    if(c.kind==ROM_MARKER_DRIVER){
+        // Older 1 KiB S32K packages may contain the T008 driver descriptor.
+        // Extended headers and GD32 headers use erased padding after the tag.
+        if((bms || c.prefix!=LegacyDriverPrefix) &&
+           !filled(data,c.marker+MarkerBytes,begin,char(0xff)))
+            return failure(PackageIssue::ConfigChecksum,"Driver header padding is not erased");
+    }
+    if(bms && c.kind==ROM_MARKER_CAL){
+        const auto *header=reinterpret_cast<const quint8 *>(data.constData()+c.offset);
+        if(end-begin!=BmsCalibPayloadBytes ||
+           memcmp(header,"GD32CAL1",8)!=0 || header[8]==0u || header[8]==0xffu)
+            return failure(PackageIssue::ConfigChecksum,"Invalid GD32MBMS Calib descriptor or length");
+        const int commit=c.marker-4;
+        if(RomMarker_Read32(header+24)!=RomMarker_Crc32(header,24u) ||
+           !filled(data,c.offset+28,commit,char(0xff)))
+            return failure(PackageIssue::ConfigChecksum,"Invalid GD32MBMS Calib descriptor CRC or padding");
+        if(!filled(data,commit,c.marker,char(0xff)))
+            return failure(PackageIssue::ConfigChecksum,"GD32MBMS Calib commit word must be erased");
+    }
     if(crc32(data.mid(begin,end-begin))!=marker.bodyCrc)
         return failure(PackageIssue::BodyChecksum,"Body CRC32 mismatch");
 
     const bool t010App=c.kind==ROM_MARKER_APP && data.mid(c.offset,8)=="T010APP1";
+    if(c.kind==ROM_MARKER_APP && c.prefix!=LegacyPrefix && !t010App){
+        const auto *descriptor=reinterpret_cast<const quint8 *>(data.constData()+c.offset);
+        if(memcmp(descriptor,"T008APP2",8)!=0 ||
+           qFromLittleEndian<quint32>(descriptor+8)!=quint32(c.length-c.prefix))
+            return failure(PackageIssue::TypeUnknown,"Invalid App descriptor for variable header");
+    }
+    if(bms && c.kind==ROM_MARKER_APP &&
+       (!t010App || data.mid(c.offset+14,ROM_MARKER_PROJECT_BYTES)!=ROM_MARKER_BMS_PROJECT))
+        return failure(PackageIssue::ProjectConflict,"Invalid GD32MBMS App descriptor");
     if(t010App){
         const auto *descriptor=reinterpret_cast<const quint8 *>(data.constData()+c.offset);
-        if(qFromLittleEndian<quint32>(descriptor+8)!=quint32(c.length-Page) ||
+        if(qFromLittleEndian<quint32>(descriptor+8)!=quint32(c.length-c.prefix) ||
            qFromLittleEndian<quint16>(descriptor+12)>999 || descriptor[87]>1 ||
            !filled(data,c.offset+88,c.marker,char(0xff)))
             return reject(error,"Invalid T010 App descriptor");
@@ -168,17 +202,84 @@ bool validate(const QByteArray &data, const Candidate &c, RomMarker &marker, QSt
                filled(data,field,field+16,' '))
                 return reject(error,"Empty T010 App dependency field");
         }
-        const auto *vectors=descriptor+Page;
-        if(c.length<Page+8)return reject(error,"T010 App vector table is incomplete");
+        if(c.length<c.prefix+8)return reject(error,"T010 App vector table is incomplete");
+        const auto *vectors=descriptor+c.prefix;
         const auto stack=qFromLittleEndian<quint32>(vectors);
-        if(stack<=0x1fff9000u || stack>0x20001400u || (stack&7u) ||
-           !(qFromLittleEndian<quint32>(vectors+4)&1u))
-            return failure(PackageIssue::AddressUnknown,"Invalid T010 App vectors");
+        const auto reset=qFromLittleEndian<quint32>(vectors+4);
+        if(!stack || (stack&7u) || !(reset&1u) || reset==0xffffffffu){
+            if(!bms)return failure(PackageIssue::AddressUnknown,"Invalid T010 App vectors");
+            // Keep the identified GD32 member and finish validating its body and A/B pair.
+            if(details)details->appVectorAddressWarning=true;
+        }
     }
     if(c.kind==ROM_MARKER_APP || c.kind==ROM_MARKER_BOOT){
-        if(c.length%Page)return reject(error,"Invalid ROM member page alignment");
-        for(int at=begin;at+Page<=end;at+=Page)
-            if(filled(data,at,at+Page,char(0xff)))return reject(error,"ROM member contains an erased page");
+        // BMS and legacy S32K packers pad the body in pages. A longer header
+        // moves the first body byte without changing the packer's page size.
+        const int pageBytes=bms?BmsAppPageBytes:qMin(c.prefix,LegacyPrefix);
+        if((end-begin)%pageBytes)return reject(error,"Invalid ROM body page alignment");
+        for(int at=begin;at<end;at+=pageBytes)
+            if(filled(data,at,at+pageBytes,char(0xff)))return reject(error,"ROM member contains an erased page");
+    }
+    return true;
+}
+
+bool validAppPair(const QByteArray &first, const QByteArray &second, const RomMarker &a,
+                  const RomMarker &b, QString &error, Inspection &details)
+{
+    if(appSlot(first)!=0 || appSlot(second)!=1){
+        details.issue=PackageIssue::AddressConflict;
+        return reject(error,"T010 App A/B slot order is invalid");
+    }
+    // Bytes 30..45 are a display value, independent of the tag's hardware code.
+    if(first.mid(12,18)!=second.mid(12,18) || first.mid(46,41)!=second.mid(46,41) ||
+       !RomMarker_Match(&a,&b)){
+        details.issue=PackageIssue::ProjectConflict;
+        return reject(error,"T010 App A/B identities differ");
+    }
+    return true;
+}
+
+bool findMembers(const QByteArray &data, bool single, QVector<Candidate> &found,
+                 QString &error, Inspection &details)
+{
+    QString candidateError;
+    Inspection candidateDetails;
+    for(const auto &group:arrangements(data,single)){
+        QString why;
+        Inspection scanned;
+        for(const auto &member:group){
+            RomMarker marker{};
+            scanned.type=member.kind;
+            if(!validate(data,member,marker,why,&scanned))break;
+            scanned.markers.append(marker);
+        }
+        if(why.isEmpty() && group.size()==2 && group.first().kind==ROM_MARKER_APP){
+            const auto &a=group.first();
+            const auto &b=group.last();
+            validAppPair(data.mid(a.offset,a.length),data.mid(b.offset,b.length),
+                         scanned.markers.first(),scanned.markers.last(),why,scanned);
+        }
+        if(!why.isEmpty()){
+            if(candidateError.isEmpty() || (scanned.bmsProduct && !candidateDetails.bmsProduct)){
+                candidateError=why;
+                candidateDetails=scanned;
+            }
+            continue;
+        }
+        if(!found.isEmpty()){
+            details.issue=PackageIssue::AmbiguousLayout;
+            details.bmsProduct=details.bmsProduct || scanned.bmsProduct;
+            return reject(error,"Ambiguous ROM header size or member boundaries");
+        }
+        found=group;
+        details=scanned;
+        details.issue=PackageIssue::None;
+    }
+    if(found.isEmpty() && !candidateError.isEmpty()){
+        error=candidateError;
+        details=candidateDetails;
+        details.markers.clear();
+        return false;
     }
     return true;
 }
@@ -192,9 +293,13 @@ int appSlot(const QByteArray &data)
 
 bool readMember(const Segment &segment, RomMarker &marker, QString &error)
 {
-    const auto members=membersIn(segment.data);
-    if(members.size()!=1)return reject(error,"No single CRC32 member");
-    return validate(segment.data,members.first(),marker,error);
+    error.clear();
+    QVector<Candidate> members;
+    Inspection details;
+    if(!findMembers(segment.data,true,members,error,details))return false;
+    if(members.isEmpty())return reject(error,"No single CRC32 member");
+    marker=details.markers.first();
+    return true;
 }
 
 bool inspect(const FirmwareImage &image, quint32 &kind, QVector<Segment> &members,
@@ -206,32 +311,47 @@ bool inspect(const FirmwareImage &image, quint32 &kind, QVector<Segment> &member
     if(details)*details={};
     QVector<Segment> result;
     QVector<RomMarker> markers;
+    bool appVectorAddressWarning=false;
     for(const auto &seg:image.segments){
         const int length=int(seg.data.size());
-        if(legacyAt(seg.data,0) || legacyAt(seg.data,Page-MarkerBytes) ||
+        if(details){
+            const bool bmsDescriptor=seg.data.startsWith("T010APP1") &&
+                seg.data.mid(14,ROM_MARKER_PROJECT_BYTES)==ROM_MARKER_BMS_PROJECT;
+            const auto bmsAt=[&](int at){
+                return seg.data.mid(at,ROM_MARKER_PROJECT_BYTES)==ROM_MARKER_BMS_PROJECT;
+            };
+            details->bmsProduct=details->bmsProduct || bmsDescriptor ||
+                seg.data.startsWith("GD32CAL1") || bmsAt(0);
+            for(const int prefix:PackagePrefixes)
+                if(bmsAt(prefix==LegacyPrefix?PageMarker:prefix-MarkerBytes))details->bmsProduct=true;
+        }
+        if(legacyAt(seg.data,0) || legacyAt(seg.data,LegacyPrefix-MarkerBytes) ||
            legacyAt(seg.data,length-MarkerBytes) || legacyAt(seg.data,length/2-MarkerBytes))
             return reject(error,"Retired package format");
-        const auto found=membersIn(seg.data);
+        QVector<Candidate> found;
+        Inspection scanned;
+        if(!findMembers(seg.data,false,found,error,scanned)){
+            if(details){
+                scanned.bmsProduct=scanned.bmsProduct || details->bmsProduct;
+                *details=scanned;
+            }
+            return false;
+        }
         if(found.isEmpty())return true;
-        for(const auto &candidate:found){
-            if(details)details->type=candidate.kind;
-            RomMarker marker{};
-            if(!validate(seg.data,candidate,marker,error,details))return false;
+        appVectorAddressWarning=appVectorAddressWarning || scanned.appVectorAddressWarning;
+        if(details)details->bmsProduct=details->bmsProduct || scanned.bmsProduct;
+        for(int i=0;i<found.size();++i){
+            const auto &candidate=found.at(i);
+            const auto &marker=scanned.markers.at(i);
             if(result.size()>=2 || (!result.isEmpty() &&
                (markers.first().kind!=marker.kind || (marker.kind!=ROM_MARKER_APP && marker.kind!=ROM_MARKER_BOOT))))
                 return true;
             const auto data=seg.data.mid(candidate.offset,candidate.length);
-            if(!result.isEmpty()){
-                if(marker.kind==ROM_MARKER_APP &&
-                   (appSlot(result.first().data)!=0 || appSlot(data)!=1)){
-                    if(details)details->issue=PackageIssue::AddressConflict;
-                    return reject(error,"T010 App A/B slot order is invalid");
-                }
-                if(marker.kind==ROM_MARKER_APP){
-                    const auto &first=result.first().data;
-                    // Bytes 30..45 are a display value, independent of the tag's hardware code.
-                    if(first.mid(12,18)!=data.mid(12,18) || first.mid(46,41)!=data.mid(46,41))
-                        return reject(error,"T010 App A/B descriptor identities differ");
+            if(!result.isEmpty() && marker.kind==ROM_MARKER_APP){
+                Inspection pair;
+                if(!validAppPair(result.first().data,data,markers.first(),marker,error,pair)){
+                    if(details)details->issue=pair.issue;
+                    return false;
                 }
             }
             const quint64 address=quint64(seg.address)+quint32(candidate.offset);
@@ -248,6 +368,7 @@ bool inspect(const FirmwareImage &image, quint32 &kind, QVector<Segment> &member
     if(details){
         details->issue=PackageIssue::None;
         details->markers=markers;
+        details->appVectorAddressWarning=appVectorAddressWarning;
     }
     members=result;
     return true;

@@ -73,44 +73,43 @@ bool FirmwareImage::planSlots(const FirmwareImage &image,quint32 base,quint32 b,
     primary.clear();alternate.clear();error.clear();
     if(issue)*issue=PackageIssue::AddressUnknown;
     if(image.segments.isEmpty()){error="Target image is empty";return false;}
-    const auto sourceMismatch=[&](quint32 start,int bytes){
-        if(issue)*issue=PackageIssue::AddressConflict;
-        auto hex=[](quint32 value){return QString("0x%1").arg(value,8,16,QChar('0'));};
-        error=QString("HEX source start %1 (%2 bytes for 0x34) does not match configured start %3")
-            .arg(hex(start)).arg(bytes).arg(hex(base));
-        if(hasB)error+=" or "+hex(b);
-        error+=QString(" (configured length %1 bytes for 0x31 when erasing)").arg(length);
-        return false;
-    };
+    Q_UNUSED(length); // Erase length is sent as configured; the ECU validates its range.
     quint32 kind=0;
     QVector<Segment> members;
-    if(!single&&!page::inspect(image,kind,members,error))return false;
+    page::Inspection details;
+    if(!single&&!page::inspect(image,kind,members,error,&details)){
+        if(issue)*issue=details.issue;
+        return false;
+    }
+    if(details.bmsProduct && members.isEmpty()){
+        error="Unrecognized GD32MBMS package layout";
+        return false;
+    }
     if(members.isEmpty()){
         auto member=image.segments.first();
         if(image.segments.size()!=1 || member.data.isEmpty()){
             error="Single file needs one continuous data range";
             return false;
         }
-        if(!image.binary && member.address!=base && (!hasB || member.address!=b))
-            return sourceMismatch(member.address,member.data.size());
-        if(image.binary)member.address=base;
+        // HEX source addresses are metadata. A matching configured B can
+        // identify a legacy single member, but never supplies a new destination.
+        member.address=hasB && !image.binary && member.address==b?b:base;
         primary.append(member);
         if(issue)*issue=PackageIssue::None;
         return true;
     }
-    if(members.size()>1 && (!hasB || base==b)){
-        if(issue&&hasB)*issue=PackageIssue::AddressConflict;
-        error="A/B file needs two distinct configured destinations";
+    if(details.bmsProduct && kind==ROM_MARKER_BOOT){
+        if(issue)*issue=PackageIssue::TypeUnknown;
+        error="GD32MBMS fixed Boot is not an online download target";
         return false;
     }
     for(int index=0;index<members.size();++index){
         auto member=members.at(index);
-        const bool slotB=index==1 || (kind==ROM_MARKER_APP && page::appSlot(member.data)==1)
-            || (!image.binary && members.size()==1 && member.address==b);
-        const quint32 destination=hasB && slotB?b:base;
-        if(!image.binary && member.address!=destination)
-            return sourceMismatch(member.address,member.data.size());
-        member.address=destination;
+        if(index==1 && !hasB)break; // No alternate destination was configured.
+        const int appSlot=kind==ROM_MARKER_APP?page::appSlot(member.data):-1;
+        const bool slotB=index==1 || (members.size()==1 &&
+            (appSlot>=0?appSlot==1:!image.binary && member.address==b));
+        member.address=hasB && slotB?b:base;
         (index==0?primary:alternate).append(member);
     }
     if(issue)*issue=PackageIssue::None;
@@ -131,7 +130,7 @@ bool FirmwareImage::hasCurrentMarker(const FirmwareImage &image){
     QVector<Segment> members;
     QString error;
     page::Inspection details;
-    return page::inspect(image,kind,members,error)?kind!=0:details.unexpectedProject.isEmpty();
+    return page::inspect(image,kind,members,error,&details)?kind!=0:details.unexpectedProject.isEmpty();
 }
 bool FirmwareImage::validateMarkerSet(const QVector<QPair<Segment,quint32>> &parts,QString &error,bool){
     RomMarker reference{};

@@ -6,7 +6,7 @@
 
 [简体中文](README.md) · English · [GitHub: SimpleCN](https://github.com/qwcfgd/SimpleCN)
 
-![Version](https://img.shields.io/badge/version-1.69-2563eb)
+![Version](https://img.shields.io/badge/version-1.70-2563eb)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-475569)
 ![Qt](https://img.shields.io/badge/Qt-5_%7C_6-41cd52)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-blue)](LICENSE)
@@ -18,6 +18,12 @@ Developed with assistance from OpenAI Codex.
 </div>
 
 Physical LIN downloads at 19,200 bit/s use a fixed 10 ms slot shared by request headers (0x3C) and response polling headers (0x3D). Each slot submits one frame. Transmit confirmation, protocol waits, and host scheduling can extend the observed interval. Manual diagnostics and other baud rates still use their diagnostic scheduling settings.
+
+## V1.70
+
+- FlashDriver, Boot, App and Calib accept 1, 2, 4, 8 and 16 KiB headers and verify the marker and body CRC32. The Driver marker starts at byte zero. For the other roles, the marker starts at `+0xC00` in a 4 KiB header and occupies the last 64 bytes of the other header sizes.
+- BIN and Intel HEX transfers use the configured destination. Erase requests carry the configured erase length. Download requests carry the selected member's actual byte count. The ECU reports the outcome.
+- GD32MBMS hardware 1 / PT1 supports a FlashDriver with App A/B or a FlashDriver with standalone Calib over CAN. Each runs in its own transaction. BMS Boot uses the factory workflow. The four-byte date code is retained for traceability. Hardware validation is pending.
 
 ## V1.69
 

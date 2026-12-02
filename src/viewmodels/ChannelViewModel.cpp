@@ -279,7 +279,7 @@ bool ChannelViewModel::inspectDownloadFile(const QString &path,QString &suggeste
     DownloadIssues local;
     auto &report=issues?*issues:local;
     boot::PackageIssue issue=boot::PackageIssue::None;
-    if(!boot::FirmwareImage::load(path,0x5000,image,error,&issue)){
+    if(!boot::FirmwareImage::load(path,0,image,error,&issue)){
         if(issue==boot::PackageIssue::Io)return false;
         report.add(issue,path);
         error=local.text();

@@ -8,7 +8,7 @@ namespace boot {
 enum class PackageIssue {
     None, Io, AddressConflict, AddressUnknown, BodyChecksum, ConfigChecksum,
     ProjectConflict, ProjectUnknown, HardwareConflict, HardwareUnknown,
-    MilestoneConflict, MilestoneUnknown, TypeUnknown
+    MilestoneConflict, MilestoneUnknown, TypeUnknown, AmbiguousLayout
 };
 struct Segment { quint32 address=0; QByteArray data; };
 struct FirmwareImage {

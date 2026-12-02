@@ -19,11 +19,18 @@ private:
     QStringList m_readErrors;
 };
 
+struct DownloadIdentity {
+    QByteArray project;
+    QByteArray driverStage;
+    bool bmsProduct=false;
+    bool incompatible=false;
+};
+
 struct DownloadProduct {
     QByteArray hardwareCode;
 
     static bool load(DownloadProduct &product, QString &error);
     bool check(const boot::FirmwareImage &image, const QString &path, quint32 role,
-               QByteArray &driverStage, DownloadIssues &issues,boot::PackageIssue &issue) const;
+               DownloadIdentity &identity, DownloadIssues &issues,boot::PackageIssue &issue) const;
 };
 }

@@ -6,7 +6,7 @@
 
 简体中文 · [English](README.en.md) · [GitHub：SimpleCN](https://github.com/qwcfgd/SimpleCN)
 
-![Version](https://img.shields.io/badge/version-1.69-2563eb)
+![Version](https://img.shields.io/badge/version-1.70-2563eb)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-475569)
 ![Qt](https://img.shields.io/badge/Qt-5_%7C_6-41cd52)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-blue)](LICENSE)
@@ -18,6 +18,12 @@
 </div>
 
 实物 LIN 下载在 19,200 bit/s 时固定使用共享的 10 ms 调度时隙，涵盖请求帧头（0x3C）和响应轮询帧头（0x3D）。每个时隙只提交一帧，发送确认、协议等待和主机调度可能延长实际帧头间隔。手动诊断和其他波特率仍使用其诊断调度设置。
+
+## V1.70
+
+- FlashDriver、Boot、App、Calib 按角色识别 1、2、4、8、16 KiB 包头，核验标签和正文 CRC32。Driver 标签在文件起点，另外三类沿用 4 KiB 头的 `+0xC00`，其余头型的标签在头部最后 64 字节。
+- BIN 和 Intel HEX 均使用通道中配置的目标起址。擦除请求携带配置的擦除长度，下载请求携带所选成员的实际字节数。ECU 返回的结果按原流程显示。
+- GD32MBMS（硬件 1、PT1）在 CAN 上支持 FlashDriver 配 App A/B，或 FlashDriver 配单 Calib。两者分次执行。BMS Boot 保留工厂流程。四字节日期码用于追溯。实板验证待完成。
 
 ## V1.69
 
