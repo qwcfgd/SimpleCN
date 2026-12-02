@@ -74,11 +74,11 @@ private slots:
     void packageIssuesGroupKnownValuesWithoutFalseFailures(){
         host::DownloadProduct product{ROM_MARKER_HARDWARE_CODE};
         host::DownloadIssues issues;
-        host::DownloadIdentity identity;
+        QByteArray driverStage;
         PackageIssue issue;
         auto check=[&](QByteArray bytes,quint32 role){
             FirmwareImage image;image.binary=true;image.segments.append({0,bytes});
-            return product.check(image,"package.bin",role,identity,issues,issue);
+            return product.check(image,"package.bin",role,driverStage,issues,issue);
         };
         auto driver=marker_fixture::driver();
         driver.replace(0,8,"TST02000");
@@ -94,104 +94,13 @@ private slots:
         boot[int(ROM_MARKER_APP_OFFSET)+16]=char(0xff);
         QVERIFY(!check(boot,ROM_MARKER_BOOT));
         QCOMPARE(issue,PackageIssue::HardwareUnknown);
-        QVERIFY(identity.driverStage.isEmpty());
+        QVERIFY(driverStage.isEmpty());
         issues.add(PackageIssue::AddressUnknown,"driver.bin",ROM_MARKER_DRIVER);
         issues.add(PackageIssue::AddressConflict,"app.bin",ROM_MARKER_APP);
         QCOMPARE(issues.text(),QStringLiteral("地址冲突：App；无法识别地址：FlashDriver\n"
             "项目号冲突：App(%1)-FlashDriver,Calib(TST02000)；无法识别硬件版本：FlashDriver,Boot")
             .arg(QString::fromLatin1(ROM_MARKER_PROJECT_KEYWORD)));
         QVERIFY(issues.hasInformationIssue());
-    }
-    void bmsPreflightMatchesDriverAndRejectsDamagedPackages(){
-        constexpr quint32 base=0x08005800;
-        const auto check=[](QByteArray bytes,quint32 role,host::DownloadIdentity &identity){
-            host::DownloadProduct product{ROM_MARKER_HARDWARE_CODE};
-            host::DownloadIssues issues;
-            PackageIssue issue;
-            FirmwareImage image;
-            image.binary=true;
-            image.segments={{0,bytes}};
-            return product.check(image,"test.bin",role,identity,issues,issue);
-        };
-        const auto app=marker_fixture::descriptorApp(2048,0,base,true);
-        const auto driver=marker_fixture::bmsDriver();
-        host::DownloadIdentity matching;
-        QVERIFY(check(driver,ROM_MARKER_DRIVER,matching));
-        QVERIFY(check(app,ROM_MARKER_APP,matching));
-        QCOMPARE(matching.project,QByteArray("GD32MBMS"));
-        QVERIFY(check(marker_fixture::bmsCalib(),ROM_MARKER_CAL,matching));
-        auto fixedBoot=marker_fixture::boot();
-        marker_fixture::seal(fixedBoot,ROM_MARKER_BOOT,"1PT1","20261012",4096,ROM_MARKER_BMS_PROJECT);
-        host::DownloadIdentity bootSelection;
-        QVERIFY(check(driver,ROM_MARKER_DRIVER,bootSelection));
-        QVERIFY(!check(fixedBoot,ROM_MARKER_BOOT,bootSelection));
-        host::DownloadIdentity mixed;
-        QVERIFY(check(marker_fixture::driver(),ROM_MARKER_DRIVER,mixed));
-        QVERIFY(!check(app,ROM_MARKER_APP,mixed));
-        QVERIFY(mixed.incompatible);
-        auto wrongStage=app;
-        marker_fixture::seal(wrongStage,ROM_MARKER_APP,"1PT2","20261010",2048,ROM_MARKER_BMS_PROJECT);
-        host::DownloadIdentity stage;
-        QVERIFY(!check(wrongStage,ROM_MARKER_APP,stage));
-        QVERIFY(stage.incompatible);
-        auto damaged=app;
-        damaged[2048+32]=0;
-        host::DownloadIdentity corrupt;
-        QVERIFY(!check(damaged,ROM_MARKER_APP,corrupt));
-        QVERIFY(corrupt.incompatible);
-    }
-    void bmsAppVectorWarningPreservesBothSlots_data(){
-        QTest::addColumn<bool>("splitHex");
-        QTest::addColumn<bool>("warnA");
-        QTest::newRow("BIN warning in A")<<false<<true;
-        QTest::newRow("BIN warning in B")<<false<<false;
-        QTest::newRow("HEX warning in A")<<true<<true;
-        QTest::newRow("HEX warning in B")<<true<<false;
-    }
-    void bmsAppVectorWarningPreservesBothSlots(){
-        QFETCH(bool,splitHex);
-        QFETCH(bool,warnA);
-        constexpr int prefix=2048;
-        auto a=marker_fixture::descriptorApp(prefix,0,0x31000,true);
-        auto b=marker_fixture::descriptorApp(prefix,1,0x71000,true);
-        auto &warned=warnA?a:b;
-        marker_fixture::put32(warned,prefix,0x45123004);
-        marker_fixture::seal(warned,ROM_MARKER_APP,"1PT1","20261010",prefix,ROM_MARKER_BMS_PROJECT);
-        FirmwareImage image;
-        image.binary=!splitHex;
-        if(splitHex)image.segments={{0x31000,a},{0x71000,b}};
-        else image.segments={{0,a+b}};
-
-        host::DownloadProduct product{ROM_MARKER_HARDWARE_CODE};
-        host::DownloadIdentity identity;
-        host::DownloadIssues issues;
-        PackageIssue issue;
-        QVERIFY(product.check(image,"pair",ROM_MARKER_APP,identity,issues,issue));
-        QVERIFY(!identity.incompatible);
-        QCOMPARE(issues.text(),QStringLiteral("无法识别地址：App"));
-        QVector<Segment> primary,alternate;
-        QString error;
-        QVERIFY2(FirmwareImage::planSlots(image,0x61011,0x91033,true,73,primary,alternate,error),qPrintable(error));
-        QCOMPARE(primary.size(),1);
-        QCOMPARE(alternate.size(),1);
-        QCOMPARE(primary.first().address,quint32(0x61011));
-        QCOMPARE(alternate.first().address,quint32(0x91033));
-        QCOMPARE(primary.first().data,a);
-        QCOMPARE(alternate.first().data,b);
-    }
-    void bmsCalibAndAppRequireSeparateTransactions(){
-        FlashProfile profile;
-        ContractWire wire;
-        UdsSession session(wire,{});
-        FlashJob job(session,profile,std::make_unique<SimulationKey>());
-        FirmwareImage app,driver,calib;
-        app.segments={{0,marker_fixture::descriptorApp(2048,0,0x08005800,true)}};
-        driver.segments={{0,marker_fixture::bmsDriver()}};
-        calib.segments={{0,marker_fixture::bmsCalib()}};
-        QString error;
-        QVERIFY(!job.prepare(app,driver,{},calib,{},error));
-        QVERIFY(error.contains("separate download"));
-        QVERIFY(wire.requests.isEmpty());
     }
     void warningWaitsForCurrentConfirmation_data(){
         QTest::addColumn<bool>("accept");
@@ -343,28 +252,6 @@ private slots:
         for(int i=0;i<history.size();++i){QCOMPARE(history[i].payload,be32(20000+i));QCOMPARE(history[i].timeUs,qint64((20000+i)*100));}
         vm.clearTrace();QVERIFY(vm.traceHistory().isEmpty());host::FrameRecord next;next.captureUs=9000000;vm.observeFrames({next});QCOMPARE(vm.traceHistory().first().timeUs,qint64(0));
     }
-    void configuredHexDestinationIsIndependentOfPackageRole_data(){
-        QTest::addColumn<quint32>("role");
-        for(const auto kind:{ROM_MARKER_DRIVER,ROM_MARKER_BOOT,ROM_MARKER_CAL,ROM_MARKER_APP})
-            QTest::newRow(qPrintable(QString::number(kind)))<<quint32(kind);
-    }
-    void configuredHexDestinationIsIndependentOfPackageRole(){
-        QFETCH(quint32,role);
-        const auto bytes=role==ROM_MARKER_DRIVER?marker_fixture::driver():
-            role==ROM_MARKER_BOOT?marker_fixture::boot():
-            role==ROM_MARKER_CAL?marker_fixture::calib():marker_fixture::app();
-        FirmwareImage image;
-        image.binary=false;
-        image.segments={{0x12340000,bytes}};
-        QVector<Segment> primary,alternate;
-        QString error;
-        QVERIFY2(FirmwareImage::planSlots(image,0x9abc0011,0,false,0xf015,primary,alternate,error),
-                 qPrintable(error));
-        QCOMPARE(primary.first().address,quint32(0x9abc0011));
-        QCOMPARE(primary.first().data,bytes);
-        QVERIFY(alternate.isEmpty());
-        QCOMPARE(image.segments.first().address,quint32(0x12340000));
-    }
     void actualLengthsAndContinuousHex(){
         QString error;QVector<Segment> a,b;FirmwareImage image;image.binary=true;
         image.segments={{0x15000,QByteArray(8192,'A')}};
@@ -375,9 +262,7 @@ private slots:
         image.binary=false;image.segments={{0x15000,QByteArray(4096,'A')},{0x16000,QByteArray(4096,'a')},{0x49000,QByteArray(4096,'B')}};
         QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));QCOMPARE(a.size(),1);QCOMPARE(a[0].data.size(),8192);QCOMPARE(b[0].data.size(),4096);
         image.segments[1].address=0x17000;QVERIFY(!FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
-        image.segments={{0x16000,QByteArray(4096,'A')}};
-        QVERIFY2(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error),qPrintable(error));
-        QCOMPARE(a.first().address,quint32(0x15000));
+        image.segments={{0x16000,QByteArray(4096,'A')}};QVERIFY(!FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
         image.segments={{0x15000,QByteArray(0x58000,'A')}};QVERIFY(FirmwareImage::planSlots(image,0x15000,0,false,0x57000,a,b,error));
     }
     void bAddressDoesNotImplyDualBin(){
@@ -402,7 +287,7 @@ private slots:
         QFile original(path);QVERIFY(original.open(QIODevice::ReadOnly));const auto bytes=original.readAll();
         QCOMPARE(a.size(),1);QCOMPARE(a[0].data,bytes);QCOMPARE(plan.application[0].data,bytes);QVERIFY(bytes.size()<0x57000);
     }
-    void compilerBootBinsUseConfiguredDestinations(){
+    void compilerBootBinsKeepTheirLinkAddresses(){
         const auto root=qEnvironmentVariable("DOWNLOAD_CONTRACT_BOOT_ROOT");
         if(root.isEmpty())QSKIP("Set DOWNLOAD_CONTRACT_BOOT_ROOT for native Boot A/B validation");
         auto read=[&](const QString &name){QFile file(root+"/"+name);return file.open(QIODevice::ReadOnly)?file.readAll():QByteArray();};
@@ -416,10 +301,7 @@ private slots:
         QVERIFY2(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,primary,alternate,error),qPrintable(error));
         QCOMPARE(primary[0].data,a);QCOMPARE(alternate[0].data,b);QCOMPARE(alternate[0].address,quint32(0x6d000));
         image.segments[0].data=b+a;
-        QVERIFY2(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,primary,alternate,error),
-                 qPrintable(error));
-        QCOMPARE(primary.first().data,b);
-        QCOMPARE(alternate.first().data,a);
+        QVERIFY(!FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,primary,alternate,error));
     }
     void originalRomLoopAndOneFinalDependency(){
         FlashProfile p;p.flow="boot";p.resetWaitMs=0;p.bootEraseLength=0xf000;p.bootHasB=true;p.bootBBase=0x6d000;

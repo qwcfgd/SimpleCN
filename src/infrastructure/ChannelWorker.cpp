@@ -475,7 +475,7 @@ void ChannelWorker::beginDownload(){
         return;
     }
     // effectiveDownloadFiles orders FlashDriver before the other members.
-    DownloadIdentity identity;
+    QByteArray driverStage;
     DownloadIssues issues;
     QSet<quint32> singlePackages;
     bool cannotSend=false;
@@ -502,11 +502,7 @@ void ChannelWorker::beginDownload(){
             continue;
         }
         const bool appOrBoot=kind==ROM_MARKER_APP||kind==ROM_MARKER_BOOT;
-        const bool recognized=product.check(image,path,kind,identity,issues,issue);
-        if(identity.incompatible){
-            cannotSend=true;
-            continue;
-        }
+        const bool recognized=product.check(image,path,kind,driverStage,issues,issue);
         bool single=!recognized;
         if(single&&!appOrBoot&&!DownloadIssues::isInformationIssue(issue)){
             cannotSend=true;
@@ -518,7 +514,7 @@ void ChannelWorker::beginDownload(){
                 lengthText.toUInt(nullptr,16),primary,alternate,error,&issue,singleMember);
         };
         bool planned=plan(single);
-        if(!planned&&!single&&appOrBoot&&!identity.bmsProduct){
+        if(!planned&&!single&&appOrBoot){
             issues.add(issue,path,kind);
             single=true;
             planned=plan(true);
@@ -526,16 +522,8 @@ void ChannelWorker::beginDownload(){
         if(!planned){
             issues.add(issue,path,kind);
             cannotSend=true;
-        }else{
-            if(single)singlePackages.insert(kind);
-            if(kind==ROM_MARKER_DRIVER)driver.segments=std::move(primary);
-        }
+        }else if(single)singlePackages.insert(kind);
     }
-    if(identity.bmsProduct && m_settings.bus!=Bus::Can){
-        rejectPreflight(QStringLiteral("GD32MBMS requires a CAN download channel"));
-        return;
-    }
-    if(identity.bmsProduct && !singlePackages.isEmpty())cannotSend=true;
     const auto detail=issues.text();
     if(cannotSend){
         rejectPreflight(detail);
@@ -570,7 +558,7 @@ void ChannelWorker::beginDownload(){
     if(!m_settings.simulation)emit logMessage(profile.keyLibrary.trimmed().isEmpty()
         ?"未配置 27 DLL：收到的 seed 原样作为 key 发送":"安全访问使用已配置的 27 DLL");
     if(!createProtocol(profile,error,false)){failPreview(error);return;}
-    if(m_settings.simulation&&(identity.bmsProduct||profile.isT008()||profile.isS32kV2()||!bootBundle.segments.isEmpty()||boot::t008::looksLikeImage(application)||boot::t008::looksLikeDriver(driver))){
+    if(m_settings.simulation&&(profile.isT008()||profile.isS32kV2()||!bootBundle.segments.isEmpty()||boot::t008::looksLikeImage(application)||boot::t008::looksLikeDriver(driver))){
         if(m_canEcu){m_canEcu->uds.maxBlockLength=1026;m_canEcu->uds.t008VerifySkipped=true;m_canEcu->uds.t008BootSelection=!bootBundle.segments.isEmpty();}
         if(m_ecu){m_ecu->maxBlockLength=1026;m_ecu->t008VerifySkipped=true;m_ecu->t008BootSelection=!bootBundle.segments.isEmpty();}
     }

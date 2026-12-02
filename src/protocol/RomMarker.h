@@ -57,8 +57,7 @@ static inline uint32_t RomMarker_Kind(const uint8_t type[8])
 static inline int RomMarker_Decode(const uint8_t raw[64], RomMarker *out)
 {
     if (!raw || !out) return 1;
-    if (memcmp(raw,ROM_MARKER_PROJECT_KEYWORD,ROM_MARKER_PROJECT_BYTES)!=0 &&
-        memcmp(raw,ROM_MARKER_BMS_PROJECT,ROM_MARKER_PROJECT_BYTES)!=0)
+    if (memcmp(raw,ROM_MARKER_PROJECT_KEYWORD,ROM_MARKER_PROJECT_BYTES)!=0)
         return ROM_MARKER_FOREIGN_PROJECT;
     if (RomMarker_Crc32(raw,60u)!=RomMarker_Read32(raw+60u)) return 1;
     const uint32_t kind=RomMarker_Kind(raw+8u);

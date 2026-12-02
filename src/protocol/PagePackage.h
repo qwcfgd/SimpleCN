@@ -8,8 +8,6 @@ struct Inspection {
     PackageIssue issue=PackageIssue::TypeUnknown;
     quint32 type=0;
     bool hardwareMissing=false,milestoneMissing=false;
-    bool bmsProduct=false;
-    bool appVectorAddressWarning=false;
 };
 // Returns an empty member list for an unrecognized layout. A recognized
 // package must pass both CRC32 checks before its members may be used.

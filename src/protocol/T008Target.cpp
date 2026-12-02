@@ -59,7 +59,7 @@ bool validateCurrentDriver(const FirmwareImage &image,bool,QString &error,quint1
        le(d,offset+8,2)!=headerBytes || le(d,offset+10,2)!=0 ||
        le(d,offset+12,2)!=0 || le(d,offset+14,2)!=0)return bad();
     const auto codeEnd=le(d,offset+24);
-    if(le(d,offset+16)!=bytes||codeEnd>bytes||le(d,offset+28)!=256||le(d,offset+52)!=192||le(d,offset+56)!=4096||le(d,offset+60)!=1024||le(d,offset+64)!=0||le(d,offset+68)!=20000000)return bad();
+    if(le(d,offset+16)!=bytes||le(d,offset+20)!=0x20001400||codeEnd>bytes||le(d,offset+28)!=256||le(d,offset+52)!=192||le(d,offset+56)!=4096||le(d,offset+60)!=1024||le(d,offset+64)!=0||le(d,offset+68)!=20000000)return bad();
     const auto build=d.mid(offset+72,16);if(build==QByteArray(16,char(0))||build==QByteArray(16,char(0xff)))return bad();
     for(int i=0;i<5;++i){const auto entry=le(d,offset+32+i*4);if((entry&1)||entry<headerBytes||entry>=codeEnd)return bad();for(int j=0;j<i;++j)if(entry==le(d,offset+32+j*4))return bad();}
     const auto section=le(d,offset+88);if((section&1)||section<headerBytes||section>=codeEnd)return bad();

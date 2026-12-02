@@ -42,7 +42,6 @@ QString issueLabel(PackageIssue issue)
     case PackageIssue::MilestoneConflict:return QStringLiteral("里程碑版本冲突");
     case PackageIssue::MilestoneUnknown:return QStringLiteral("无法识别里程碑版本");
     case PackageIssue::TypeUnknown:return QStringLiteral("无法识别下载包类型");
-    case PackageIssue::AmbiguousLayout:return QStringLiteral("下载包边界不明确");
     default:return {};
     }
 }
@@ -169,7 +168,7 @@ bool DownloadProduct::load(DownloadProduct &product, QString &error)
 }
 
 bool DownloadProduct::check(const boot::FirmwareImage &image,const QString &path,quint32 role,
-                            DownloadIdentity &identity,DownloadIssues &issues,PackageIssue &issue) const
+                            QByteArray &driverStage,DownloadIssues &issues,PackageIssue &issue) const
 {
     quint32 kind=0;
     QVector<boot::Segment> members;
@@ -178,43 +177,22 @@ bool DownloadProduct::check(const boot::FirmwareImage &image,const QString &path
     const bool parsed=boot::page::inspect(image,kind,members,error,&details);
     issues.inspect(details,path);
     issue=details.issue;
-    identity.bmsProduct=identity.bmsProduct || details.bmsProduct;
-    if(!parsed||!kind||details.markers.isEmpty()){
-        identity.incompatible=identity.incompatible || details.bmsProduct || issue==PackageIssue::AmbiguousLayout;
-        return false;
-    }
+    if(!parsed||!kind||details.markers.isEmpty())return false;
     if(kind!=role){
         issue=PackageIssue::TypeUnknown;
         issues.add(issue,path,kind);
-        identity.incompatible=identity.incompatible || details.bmsProduct;
         return false;
     }
 
-    if(details.appVectorAddressWarning)issues.add(PackageIssue::AddressUnknown,path,kind);
-    if(details.bmsProduct && kind==ROM_MARKER_BOOT){
-        issue=PackageIssue::TypeUnknown;
-        issues.add(issue,path,kind);
-        identity.incompatible=true;
-        return false;
-    }
     for(const auto &marker:details.markers){
-        const QByteArray project(reinterpret_cast<const char *>(marker.project),ROM_MARKER_PROJECT_BYTES);
         const QByteArray hardware(reinterpret_cast<const char *>(marker.version),1);
         const QByteArray stage(reinterpret_cast<const char *>(marker.version+1),3);
-        const bool bms=project==ROM_MARKER_BMS_PROJECT;
-        if(identity.project.isEmpty())identity.project=project;
-        if(project!=identity.project){
-            issues.observe(PackageIssue::ProjectConflict,kind,project,true);
-            identity.incompatible=true;
-        }
-        const bool hardwareConflict=hardware!=(bms?QByteArray(ROM_MARKER_BMS_HARDWARE):hardwareCode);
+        const bool hardwareConflict=hardware!=hardwareCode;
         issues.observe(PackageIssue::HardwareConflict,kind,hardware,hardwareConflict);
-        if(kind==ROM_MARKER_DRIVER)identity.driverStage=stage;
-        const bool stageConflict=bms?stage!=ROM_MARKER_BMS_MILESTONE:
-            !identity.driverStage.isEmpty()&&stage!=identity.driverStage;
+        if(kind==ROM_MARKER_DRIVER)driverStage=stage;
+        const bool stageConflict=!driverStage.isEmpty()&&stage!=driverStage;
         issues.observe(PackageIssue::MilestoneConflict,kind,stage,stageConflict);
-        if(bms && (hardwareConflict || stageConflict))identity.incompatible=true;
     }
-    return !identity.incompatible;
+    return true;
 }
 }

@@ -246,11 +246,8 @@ private slots:
         auto badDriver=driver;badDriver.segments[0].data[1024]=char(badDriver.segments[0].data[1024]^1);
         QVERIFY(!job.start(original,badDriver,error));QVERIFY(error.contains("CRC32"));QVERIFY(wire.requests.isEmpty());
         QVERIFY(!job.start(original,t010Driver(11),error));QVERIFY(wire.requests.isEmpty());
-        QVERIFY2(FirmwareImage::loadTarget(files.filePath("app-a.hex"),0x7e000,0,false,8192,one,error),
-                 qPrintable(error));
-        QVector<Segment> primary,alternate;
-        QVERIFY2(FirmwareImage::planSlots(one,0x7e000,0,false,8192,primary,alternate,error),qPrintable(error));
-        QCOMPARE(primary.first().address,quint32(0x7e000));
+        QVERIFY(!FirmwareImage::loadTarget(files.filePath("app-a.hex"),0x7e000,0,false,8192,one,error));
+        QVERIFY2(error.contains("0x00018000")&&error.contains("118784")&&error.contains("0x0007e000")&&error.contains("8192"),qPrintable(error));
         QVERIFY(wire.requests.isEmpty());
     }
     void rom88SuppliedBinRangeReachesEcu(){
@@ -286,7 +283,7 @@ private slots:
         settings.flashPath=files.filePath("driver.bin");settings.applicationPath=files.filePath("app.bin");
         settings.downloadProfile["flow"]="boot";settings.downloadProfile["resetWaitMs"]=0;
         if(mismatch){
-            settings.applicationAddress="FFE01000";settings.applicationLength="00301234";settings.applicationBAddress.clear();
+            settings.applicationAddress="0007E000";settings.applicationLength="00002000";settings.applicationBAddress.clear();
             settings.applicationPath=files.filePath("app-a.hex");
         }
         host::ChannelViewModel vm(settings);host::ChannelPage page(&vm);page.show();auto *button=page.findChild<QPushButton*>("startButton");
@@ -295,10 +292,8 @@ private slots:
         QTRY_VERIFY(button->isEnabled());button->click();
         if(mismatch){
             QTRY_COMPARE_WITH_TIMEOUT(vm.taskState(),host::TaskState::Failed,10000);
-            const auto logs=vm.logs().join('\n');
-            QVERIFY2(logs.contains("0xffe01000")&&logs.contains("3150388")&&logs.contains("NRC(0x31)"),
-                     qPrintable(logs));
-            QVERIFY(frames.count()>0);return;
+            const auto logs=vm.logs().join('\n');QVERIFY2(logs.contains("0x00018000")&&logs.contains("118784")&&logs.contains("0x0007e000")&&logs.contains("8192")&&logs.contains("0x31"),qPrintable(logs));
+            QCOMPARE(frames.count(),0);return;
         }
         QTRY_VERIFY_WITH_TIMEOUT(vm.logs().join('\n').contains("0x34 0x00018000 (118784 bytes)")||vm.taskState()==host::TaskState::Failed,10000);
         const auto logs=vm.logs().join('\n');QVERIFY2(logs.contains("0x31 0x00018000 (204800 bytes)"),qPrintable(logs));
@@ -488,38 +483,25 @@ private slots:
         QVERIFY(t008::validateCurrentDriver(t010Driver(9),true,error,9));QVERIFY(!t008::validateCurrentDriver(t010Driver(9),true,error,11));QVERIFY(t008::validateCurrentDriver(t010Driver(11),true,error,11));QVERIFY(!t008::validateCurrentDriver(t010Driver(11),true,error,9));
     }
     void binAndHexValidation(){
-        QString error;
-        FirmwareImage image;
-        QVector<Segment> primary,alternate;
-        const quint32 base=0xfffff123u,otherBase=0x00314159u;
-        const auto first=marker_fixture::boot(0x5000,"AST1",8192);
-        const auto second=marker_fixture::boot(0x68000,"AST1",12288);
-        const auto plan=[&]{
-            return FirmwareImage::planSlots(image,base,otherBase,true,13,primary,alternate,error);
-        };
-        for(const bool hex:{false,true}){
-            const auto path=hex?file("pair.hex",intelHex({{0x5000,first},{0x68000,second}})):
-                                file("pair.bin",first+second);
-            QVERIFY2(FirmwareImage::loadTarget(path,base,otherBase,true,13,image,error),qPrintable(error));
-            QVERIFY2(plan(),qPrintable(error));
-            QCOMPARE(primary.size(),1);
-            QCOMPARE(alternate.size(),1);
-            QCOMPARE(primary.first().address,base);
-            QCOMPARE(primary.first().data,first);
-            QCOMPARE(alternate.first().address,otherBase);
-            QCOMPARE(alternate.first().data,second);
-        }
-        // Two vector-looking regions in an unmarked BIN still form one file.
-        const auto raw=linked(0x5000,4096,'A')+linked(0x68000,4096,'B');
-        QVERIFY2(FirmwareImage::load(file("unmarked.bin",raw),0,image,error),qPrintable(error));
-        QVERIFY2(plan(),qPrintable(error));
-        QCOMPARE(primary.size(),1);
-        QCOMPARE(primary.first().address,base);
-        QCOMPARE(primary.first().data,raw);
-        QVERIFY(alternate.isEmpty());
-        const auto sparse=file("sparse.hex",intelHex({{0x5000,"left"},{0x6000,"right"}}));
-        QVERIFY2(FirmwareImage::load(sparse,0,image,error),qPrintable(error));
-        QVERIFY(!plan());
+        QString e;FirmwareImage out;QVector<Segment> a,b;
+        QVERIFY(FirmwareImage::loadTarget(file("single.bin",QByteArray(4096,'A')),0x5000,0,false,8192,out,e));QVERIFY(out.binary);
+        QVERIFY(FirmwareImage::planSlots(out,0x5000,0,false,8192,a,b,e));QCOMPARE(a[0].data,QByteArray(4096,'A'));QVERIFY(b.isEmpty());
+        QVERIFY(FirmwareImage::loadTarget(file("dual.bin",linked(0x5000,4096,'A')+linked(0x10000,4096,'B')),0x5000,0x10000,true,4096,out,e));
+        QVERIFY(FirmwareImage::planSlots(out,0x5000,0x10000,true,4096,a,b,e));QCOMPARE(b[0].address,quint32(0x10000));QCOMPARE(b[0].data,linked(0x10000,4096,'B'));
+        QVERIFY(FirmwareImage::loadTarget(file("unaligned.bin",QByteArray(4097,'X')),0x5000,0x10000,true,4096,out,e));
+        QVERIFY(!FirmwareImage::loadTarget(temp.filePath("dual.bin"),0x5000,0,false,4096,out,e));QVERIFY(e.contains("second image"));
+        QVERIFY(FirmwareImage::loadTarget(temp.filePath("dual.bin"),0xfffff000,0x10000,true,4096,out,e));
+        FirmwareImage hex;hex.segments={{0x5000,QByteArray(4096,'A')},{0x6000,QByteArray(4096,'C')},{0x10000,QByteArray(8192,'B')}};
+        QVERIFY2(FirmwareImage::planSlots(hex,0x5000,0x10000,true,0x3000,a,b,e),qPrintable(e));QCOMPARE(a.size(),1);QCOMPARE(a[0].data.size(),8192);QCOMPARE(b.size(),1);
+        hex.segments[2].data.chop(4096);QVERIFY(FirmwareImage::planSlots(hex,0x5000,0x10000,true,0x3000,a,b,e));QCOMPARE(b[0].data.size(),4096);
+        hex.segments={{0x10000,QByteArray(4096,'B')}};QVERIFY(FirmwareImage::planSlots(hex,0x5000,0x10000,true,4096,a,b,e));QCOMPARE(a[0].address,quint32(0x10000));QVERIFY(b.isEmpty());
+        hex.segments={{0x5000,QByteArray(4096,'A')+QByteArray(4096,'B')}};
+        QVERIFY(FirmwareImage::planSlots(hex,0x5000,0x6000,true,4096,a,b,e));QCOMPARE(a[0].data,QByteArray(4096,'A'));QCOMPARE(b[0].data,QByteArray(4096,'B'));
+        QVERIFY(FirmwareImage::planSlots(hex,0x6000,0x5000,true,4096,a,b,e));QCOMPARE(a[0].address,quint32(0x6000));QCOMPARE(b[0].address,quint32(0x5000));
+        for(const auto seg:QVector<Segment>{{0x5001,QByteArray(4096,'X')},{0x5000,QByteArray(4095,'X')},{0x4000,QByteArray(4096,'X')},{0x5000,QByteArray(8192,'X')}}){hex.segments={seg};QCOMPARE(FirmwareImage::planSlots(hex,0x5000,0x10000,true,4096,a,b,e),seg.address==0x5000);}
+        hex.segments={{0x5000,QByteArray(4096,'A')},{0x5000,QByteArray(4096,'B')}};QVERIFY(!FirmwareImage::planSlots(hex,0x5000,0x10000,true,4096,a,b,e));
+        QVERIFY(FirmwareImage::planSlots(bin(0x5000,'A',true),0x5000,0x5000,true,4096,a,b,e));
+        QVERIFY(FirmwareImage::planSlots(bin(0x5000,'A',false),0x5001,0x10000,true,4096,a,b,e));
     }
     void compatibilityMatrix_data(){QTest::addColumn<bool>("dualBoot");QTest::addColumn<bool>("dualApp");QTest::addColumn<bool>("bootB");QTest::addColumn<bool>("appB");for(bool db:{false,true})for(bool da:{false,true})for(bool bb:{false,true})for(bool ab:{false,true})if((!bb||db)&&(!ab||da))QTest::newRow(qPrintable(QString("boot%1-app%2-select%3%4").arg(db).arg(da).arg(bb).arg(ab)))<<db<<da<<bb<<ab;}
     void compatibilityMatrix(){

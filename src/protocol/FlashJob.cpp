@@ -113,39 +113,19 @@ bool FlashJob::prepare(const FirmwareImage &app,const FirmwareImage &driverFile,
     if(m_running||m_session.busy()||!FlashProfile::fromJson(m_profile.toJson(),valid,error)||!m_key||(app.segments.isEmpty()&&bootBundle.segments.isEmpty()&&calibration.segments.isEmpty())){if(error.isEmpty())error="Job busy or missing image/key provider";return false;}
     FirmwareImage driver=driverFile;
     if(!continuousFile(driverFile.segments,driver.segments,error))return false;
-    bool recognizedPackage=!singlePackages.isEmpty(),bmsJob=false,allBms=true;
+    bool recognizedPackage=!singlePackages.isEmpty();
     const auto checkPackage=[&](const FirmwareImage &file,quint32 expected){
-        if(file.segments.isEmpty())return true;
+        if(file.segments.isEmpty()||singlePackages.contains(expected))return true;
         quint32 kind=0;
         QVector<Segment> members;
-        page::Inspection inspection;
-        const bool parsed=page::inspect(file,kind,members,error,&inspection);
-        bmsJob=bmsJob||inspection.bmsProduct;
-        allBms=allBms&&inspection.bmsProduct&&parsed&&kind==expected;
-        if(inspection.bmsProduct){
-            const QByteArray version=QByteArray(ROM_MARKER_BMS_HARDWARE)+ROM_MARKER_BMS_MILESTONE;
-            for(const auto &marker:inspection.markers)
-                if(QByteArray(reinterpret_cast<const char *>(marker.version),4)!=version)allBms=false;
-        }
-        if(singlePackages.contains(expected) && !inspection.bmsProduct &&
-           inspection.issue!=PackageIssue::AmbiguousLayout){error.clear();return true;}
-        if(!parsed)return false;
-        if(!kind){
-            if(!inspection.bmsProduct)return true; // Legacy files can use their selected role.
-            error="Unrecognized GD32MBMS package layout";
-            return false;
-        }
+        if(!page::inspect(file,kind,members,error))return false;
+        if(!kind)return true; // The selected role applies to an unrecognized single file.
         if(kind!=expected){error="Selected file has a different package role";return false;}
         recognizedPackage=true;
         return true;
     };
     if(!checkPackage(driver,ROM_MARKER_DRIVER)||!checkPackage(bootBundle,ROM_MARKER_BOOT)||
        !checkPackage(app,ROM_MARKER_APP)||!checkPackage(calibration,ROM_MARKER_CAL))return false;
-    if(bmsJob && (!allBms || driver.segments.isEmpty() || !bootBundle.segments.isEmpty() ||
-       app.segments.isEmpty()==calibration.segments.isEmpty())){
-        error="GD32MBMS requires a matching FlashDriver and either App or Calib in a separate download";
-        return false;
-    }
     if((recognizedPackage||m_profile.isS32kV2()) && driver.segments.isEmpty()){
         error="Missing RAM Driver";
         return false;

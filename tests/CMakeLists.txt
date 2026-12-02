@@ -45,7 +45,6 @@ set_tests_properties(can_protocol PROPERTIES TIMEOUT 120)
 # Verifier and simulation fixtures remain in qttemp; the application stays clean.
 file(COPY "${CMAKE_SOURCE_DIR}/profiles/fixtures" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/profiles")
 configure_file("${CMAKE_SOURCE_DIR}/profiles/stage6-can-lin-simulation.json" "${CMAKE_CURRENT_BINARY_DIR}/profiles/simulation.json" COPYONLY)
-configure_file("${DOWNLOAD_PRODUCT_FILE}" "${CMAKE_CURRENT_BINARY_DIR}/product-compatibility.json" COPYONLY)
 add_executable(VerifyRelease release_smoke.cpp)
 target_link_libraries(VerifyRelease PRIVATE bootloader_ui Qt${QT_VERSION_MAJOR}::Test)
 target_compile_definitions(VerifyRelease PRIVATE HOST_APP_RUNTIME_DIR="${HOST_RUNTIME_OUTPUT_DIR}")
@@ -58,7 +57,7 @@ if(BUILD_SEEDKEY_BRIDGE)
     set(seedkey_test_dll "${CMAKE_CURRENT_BINARY_DIR}/seedkey-fixtures/test-provider.dll")
     add_custom_command(OUTPUT "${seedkey_test_dll}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/seedkey-fixtures"
-        COMMAND "${CMAKE_COMMAND}" -E env "${SEEDKEY_COMPILER_PATH}" "${SEEDKEY_CXX32}" -shared -static -O2 "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/seedkey_provider.cpp" -o "${seedkey_test_dll}"
+        COMMAND "${SEEDKEY_CXX32}" -shared -static -O2 "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/seedkey_provider.cpp" -o "${seedkey_test_dll}"
         DEPENDS fixtures/seedkey_provider.cpp VERBATIM)
     add_custom_target(seedkey_test_provider DEPENDS "${seedkey_test_dll}")
     add_dependencies(test_download_revision seedkey_test_provider)

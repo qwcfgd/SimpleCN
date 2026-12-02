@@ -75,8 +75,7 @@ private slots:
         QVERIFY(FirmwareImage::validateCalibration(i,0x7e000,8192,e));
         for(auto range:{qMakePair(0x7e001u,4096u),qMakePair(0x7e000u,0u),qMakePair(0x7e000u,2048u),qMakePair(0xfffff000u,8192u)})QVERIFY2(FirmwareImage::validateCalibration(i,range.first,range.second,e),qPrintable(e));
         i.segments[0].data.chop(1);QVERIFY(!FirmwareImage::validateCalibration(i,0x7e000,4096,e));
-        i.binary=false;i.segments={{0x7d000,QByteArray(4096,'C')}};
-        QVERIFY2(FirmwareImage::validateCalibration(i,0x7e000,4096,e),qPrintable(e));
+        i.binary=false;i.segments={{0x7d000,QByteArray(4096,'C')}};QVERIFY(!FirmwareImage::validateCalibration(i,0x7e000,4096,e));
         i.segments={{0x7e000,QByteArray(2048,'C')},{0x7e900,QByteArray(1792,'C')}};QVERIFY(!FirmwareImage::validateCalibration(i,0x7e000,4096,e));
     }
     void calibrationUsesConfiguredEraseRange_data(){
@@ -95,11 +94,7 @@ private slots:
         }
         const auto path=temp.filePath(binary?"relocated-calib.bin":"relocated-calib.hex");QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(fileBytes),qint64(fileBytes.size()));file.close();
         QString error;FirmwareImage image;QVERIFY2(FirmwareImage::loadCalibration(path,base,eraseLength,image,error),qPrintable(error));QCOMPARE(image.segments[0].address,base);QCOMPARE(image.segments[0].data,page);
-        if(!binary){
-            FirmwareImage relocated;
-            QVERIFY2(FirmwareImage::loadCalibration(path,base+4096,eraseLength,relocated,error),qPrintable(error));
-            QCOMPARE(relocated.segments.first().address,base); // The source metadata is preserved.
-        }
+        if(!binary){FirmwareImage mismatch;QVERIFY(!FirmwareImage::loadCalibration(path,base+4096,eraseLength,mismatch,error));}
         auto p=currentProfile();p.calibBase=base;p.calibLength=eraseLength;p.negativeResponseChecks["erase"]=true;CurrentWire wire(p);
         const auto erase=QByteArray::fromHex("3101ff0044")+be32(base)+be32(eraseLength);
         if(eraseRejected)wire.overrideReply=[erase](const QByteArray &r)->std::optional<QByteArray>{if(r==erase)return QByteArray::fromHex("7f3131");return std::nullopt;};
@@ -302,12 +297,13 @@ private slots:
         QList<QByteArray> requests;int blocks=0;for(const auto &r:wire.requests){if(r.startsWith(QByteArray::fromHex("340044")))requests+=r;if(r.startsWith(char(0x36)))++blocks;}
         QCOMPARE(requests,QList<QByteArray>({QByteArray::fromHex("340044")+be32(0x20000000)+be32(255),QByteArray::fromHex("340044")+be32(0x21003)+be32(3001)}));QVERIFY(blocks>2);QCOMPARE(wire.ecu.memory(0x21003),code);QCOMPARE(wire.ecu.memory(0x20000000),ram);
     }
-    void noncontinuousFilesSendNothing_data(){QTest::addColumn<int>("mode");QTest::newRow("App-hole")<<0;QTest::newRow("Driver-hole")<<1;}
-    void noncontinuousFilesSendNothing(){
+    void noncontinuousFileAndDifferent31StartSendNothing_data(){QTest::addColumn<int>("mode");QTest::newRow("App-hole")<<0;QTest::newRow("Driver-hole")<<1;QTest::newRow("App-start-differs-from31")<<2;}
+    void noncontinuousFileAndDifferent31StartSendNothing(){
         QFETCH(int,mode);FlashProfile p;p.resetWaitMs=0;p.applicationEraseBase=0x21003;p.applicationEraseLength=0x5000;
         FirmwareImage image,driver;image.segments={{0x21003,QByteArray(3001,'A')}};driver.segments={{0x20000000,QByteArray(255,'D')}};
         if(mode==0)image.segments={{0x21003,QByteArray(100,'A')},{0x21003+101,QByteArray(100,'B')}};
         if(mode==1)driver.segments={{0x20000000,QByteArray(100,'D')},{0x20000065,QByteArray(100,'E')}};
+        if(mode==2)image.segments[0].address+=1;
         CurrentWire wire(p);UdsSession session(wire,{50,100,1000,0});FlashJob job(session,p,std::make_unique<SimulationKey>());QString error;QVERIFY(!job.start(image,driver,error));QVERIFY(wire.requests.isEmpty());
     }
     void mismatchedHexStopsFromStartButton_data(){
@@ -340,7 +336,9 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(vm.taskState(),TaskState::Failed,3000);
         QTRY_VERIFY_WITH_TIMEOUT(!report.isEmpty(),3000);
         const auto warnings=vm.logs().join('\n');
-        const QString expected=QStringLiteral("无法识别下载包类型：other-file.bin,other-origin.hex");
+        QString expected=QStringLiteral("无法识别下载包类型：other-file.bin,other-origin.hex");
+        if(role=="boot")expected.prepend(QStringLiteral("地址冲突：Boot；"));
+        if(role=="app")expected.prepend(QStringLiteral("地址冲突：App；"));
         QCOMPARE(report,expected);
         QVERIFY2(warnings.contains(report),qPrintable(warnings));
         const auto *status=page.findChild<QLabel*>("taskText");QVERIFY(status);
