@@ -18,6 +18,12 @@ endif()
 set(HOST_RUNTIME_OUTPUT_DIR "C:/Documents/0_Qt/build/Qt-SimpleCN-qt${QT_VERSION_MAJOR}"
     CACHE PATH "Application and required runtime files only")
 include(cmake/SignalDependencies.cmake)
+# TSMaster's CAN/LIN and logging DLLs share the matching Microsoft runtime.
+set(HOST_TOSUN_RUNTIME_NAMES libTSCAN.dll libTSH.dll binlog.dll libLog.dll
+    msvcp140.dll vcruntime140.dll)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    list(APPEND HOST_TOSUN_RUNTIME_NAMES vcruntime140_1.dll)
+endif()
 include(cmake/DriverRuntime.cmake)
 add_library(signal_database STATIC
     src/domain/SignalTypes.h src/model/SignalCodec.h src/model/SignalCodec.cpp

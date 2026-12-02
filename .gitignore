@@ -44,6 +44,9 @@ log/
 # 注：代码(*.cpp, *.h)、UI设计(*.ui)、资源文件(*.qrc)、图片、安装包默认保留。
 # Private algorithms, target configuration, local evidence and release archives
 /private/
+# Local vendor runtime binaries and accompanying license files.
+/driver/tosun/
+/driver/vector/
 /dist/
 /.qtcreator/
 **/[Ss]eedkey*.dll

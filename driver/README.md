@@ -7,6 +7,8 @@ This directory is copied into the executable directory as `driver/` by CMake on 
 - `vector/x64`: vxlapi64.dll from the installed Vector Platform Manager. 32-bit builds use `vector/x86/vxlapi.dll`.
 - `*/x86`: placeholders only. Supply official matching 32-bit DLLs before a 32-bit build; never rename a 64-bit DLL to impersonate a 32-bit one.
 
+CMake prefers a complete local set under `driver/<vendor>/<arch>`. If it is absent or incomplete, the build checks the installed TSMaster and Vector Platform Manager runtime directories. For a custom installation, set `TOSUN_RUNTIME_DIR` or `VECTOR_XL_RUNTIME_DIR` in the CMake cache. Both Qt presets build x64 hosts. Vendor SDK binaries are local files excluded from Git.
+
 The loaders resolve absolute paths below the application directory and do not depend on the current working directory, PATH, TSMaster installation directory or the obsolete `dll/` layout. TOSUN_SDK_DIR is an explicit developer fallback only. Optional backends fail with a useful message if their runtime is missing; this does not prevent other vendors from being used.
 
 ## Windows device drivers
