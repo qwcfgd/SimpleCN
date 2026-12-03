@@ -241,8 +241,6 @@ void FlashJob::step(const QString &id,const QByteArray &request,const QByteArray
     if(!m_running||!withinDeadline())return;report(id);const auto epoch=m_epoch;
     const auto text=stepText(id);
     if(!m_profile.enabled(id)){
-        bool bootOnlySkip=false;for(const auto &s:downloadSteps())if(id==s.id&&s.appOnly&&m_profile.flow=="boot")bootOnlySkip=true;
-        if(!bootOnlySkip)++m_ignored;
         emit stepEvent(text+"未使能跳过");next({});return;
     }
     if(!request.isEmpty()&&m_unresolvedSids.contains(quint8(request[0]))){
@@ -384,7 +382,7 @@ void FlashJob::download(){
 void FlashJob::block(){
     const auto &s=m_segments[m_index];
     const auto blockId=QString(m_index<m_driverCount?"driver36":"app36");
-    if(!m_profile.enabled(blockId)){if(m_offset<s.data.size())++m_ignored;m_offset=s.data.size();}
+    if(!m_profile.enabled(blockId))m_offset=s.data.size();
     if(m_offset>=s.data.size()){
         report("RequestTransferExit");step(m_index<m_driverCount?"driver37":"app37",QByteArray(1,char(0x37)),QByteArray(1,char(0x77)),[this](const QByteArray &){verify();});return;
     }
@@ -455,12 +453,12 @@ void FlashJob::postSteps(int index){
 }
 void FlashJob::identify(){
     const auto req=QByteArray(1,char(0x22))+char(m_profile.identityDid>>8)+char(m_profile.identityDid);
-    const bool versionObservation=m_isV2&&m_profile.identityDid==0xf189;
+    const bool versionObservation=m_profile.enabled("identity")&&m_isV2&&m_profile.identityDid==0xf189;
     const auto expected=positive(req,3)+(m_profile.simulationOnly&&!versionObservation?QByteArray("SIM-ECU"):QByteArray());
     // Even version observation uses the existing identity step and its checks.
     // A target tag must not bypass a disabled checkbox or send a different DID.
-    step("identity",req,expected,[this](const QByteArray &pdu){
-        if(m_isV2&&m_profile.identityDid==0xf189){
+    step("identity",req,expected,[this,versionObservation](const QByteArray &pdu){
+        if(versionObservation){
             if(pdu.isEmpty())m_versionObservation=QString::fromUtf8("F189 \u672a\u8bfb\u53d6\uff0c\u8bf7\u4eba\u5de5\u786e\u8ba4");
             else if(pdu.mid(3)!=m_targetPlan.version.leftJustified(9,'\0'))m_versionObservation=QString::fromUtf8("F189 \u7248\u672c\u4e0d\u5339\u914d\uff0c\u8bf7\u4eba\u5de5\u786e\u8ba4");
             else m_versionObservation=QString::fromUtf8("F189 \u7248\u672c\u5339\u914d\uff08\u5237\u540e\u89c2\u5bdf\uff09");

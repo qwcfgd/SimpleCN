@@ -254,3 +254,10 @@ add_executable(test_package_contract test_package_contract.cpp)
 target_link_libraries(test_package_contract PRIVATE bootloader_ui Qt${QT_VERSION_MAJOR}::Test)
 host_deploy(test_package_contract)
 add_test(NAME package_contract COMMAND test_package_contract -o "${CMAKE_CURRENT_BINARY_DIR}/package-contract-results.txt,txt")
+
+# Import and list interactions, with optional read-only frozen firmware samples.
+add_executable(test_download_files test_download_files.cpp)
+target_link_libraries(test_download_files PRIVATE bootloader_ui Qt${QT_VERSION_MAJOR}::Test)
+host_deploy(test_download_files)
+add_test(NAME download_files COMMAND test_download_files -o "${CMAKE_CURRENT_BINARY_DIR}/download-files-results.txt,txt")
+set_tests_properties(download_files PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)

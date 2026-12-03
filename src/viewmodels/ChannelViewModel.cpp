@@ -288,16 +288,12 @@ bool ChannelViewModel::inspectDownloadFile(const QString &path,QString &suggeste
     quint32 kind=0;
     QVector<boot::Segment> members;
     boot::page::Inspection details;
+    // Recognition describes source bytes; configured destinations belong to planning.
     if(image.binary){
         boot::page::inspect(image,kind,members,error,&details);
     }else{
-        const boot::page::Probe probes[]={
-            {m_settings.flashAddress.toUInt(nullptr,16),0,false},
-            {m_settings.bootAddress.toUInt(nullptr,16),m_settings.bootBAddress.toUInt(nullptr,16),!m_settings.bootBAddress.isEmpty()},
-            {m_settings.calibAddress.toUInt(nullptr,16),0,false},
-            {m_settings.applicationAddress.toUInt(nullptr,16),m_settings.applicationBAddress.toUInt(nullptr,16),!m_settings.applicationBAddress.isEmpty()}
-        };
-        for(const auto &probe:probes){
+        for(const auto &segment:image.segments){
+            const boot::page::Probe probe{segment.address,0,false};
             quint32 found=0;
             boot::page::inspect(image,found,members,error,&details,&probe);
             if(found && kind && found!=kind){kind=0;break;}

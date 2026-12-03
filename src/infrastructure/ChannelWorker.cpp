@@ -501,8 +501,7 @@ void ChannelWorker::beginDownload(){
             cannotSend=true;
             continue;
         }
-        const boot::page::Probe probe{base,bText.toUInt(nullptr,16),!bText.isEmpty()};
-        const bool recognized=product.check(image,path,kind,driverStage,issues,issue,&probe);
+        const bool recognized=product.check(image,path,kind,driverStage,issues,issue);
         const bool single=!recognized;
         QVector<boot::Segment> primary,alternate;
         const auto plan=[&](bool singleMember){

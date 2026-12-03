@@ -9,6 +9,7 @@
 #include "FrameColumnMenu.h"
 #include "FrameHeaderView.h"
 #include <QMenu>
+#include <QAction>
 #include <QJsonArray>
 #include <QTabWidget>
 #include <QTabBar>
@@ -176,6 +177,14 @@ void ChannelPage::build() {
     controls->addWidget(add);controls->addWidget(remove);controls->addWidget(restore);controls->addStretch();imageGrid->addLayout(controls,1,2);
     connect(m_imageTable,&QTableWidget::cellDoubleClicked,this,[this](int row,int column){if(column==0)changeDownloadRole(row);});
     connect(add,&QPushButton::clicked,this,&ChannelPage::addDownloadFiles);connect(remove,&QPushButton::clicked,this,&ChannelPage::removeDownloadFiles);
+    auto deleteFile=new QAction("删除",m_imageTable);
+    deleteFile->setObjectName("deleteDownloadFiles");deleteFile->setShortcut(QKeySequence(Qt::Key_Delete));
+    deleteFile->setShortcutContext(Qt::WidgetShortcut);deleteFile->setAutoRepeat(false);deleteFile->setEnabled(false);
+    m_imageTable->addAction(deleteFile);m_imageTable->setContextMenuPolicy(Qt::ActionsContextMenu);
+    connect(deleteFile,&QAction::triggered,this,&ChannelPage::removeDownloadFiles);
+    connect(m_imageTable,&QTableWidget::itemSelectionChanged,this,[this,deleteFile]{
+        deleteFile->setEnabled(!m_imageTable->selectionModel()->selectedRows().isEmpty());
+    });
     connect(restore,&QPushButton::clicked,this,&ChannelPage::restoreDownloadFiles);
     m_flashPath->setParent(this);m_appPath->setParent(this);m_flashPath->hide();m_appPath->hide();
     m_flashInfo->setParent(this);m_appInfo->setParent(this);m_flashInfo->hide();m_appInfo->hide();
@@ -717,9 +726,15 @@ void ChannelPage::addDownloadFiles(){
             if(!ok)continue;
         }
         const auto role=choice=="Driver"?QString("driver"):choice=="Boot"?QString("boot"):choice=="Calib"?QString("calib"):QString("app");
-        bool conflict=false;for(int row=0;row<m_imageTable->rowCount();++row)conflict|=m_imageTable->item(row,0)->data(Qt::UserRole).toString()==role;
-        if(conflict){QMessageBox::warning(this,"下载类型冲突",choice+" 已有文件，未替换或删除任何已选内容。请先修改/删除冲突项后重新添加。");continue;}
+        int conflict=-1;for(int row=0;row<m_imageTable->rowCount();++row)if(m_imageTable->item(row,0)->data(Qt::UserRole).toString()==role){conflict=row;break;}
+        if(conflict>=0){
+            QString existingRole,existingError;
+            const bool sameType=!suggestedRole.isEmpty() &&
+                m_vm->inspectDownloadFile(m_imageTable->item(conflict,1)->text(),existingRole,existingError) && existingRole==role;
+            if(!sameType){QMessageBox::warning(this,"下载类型冲突",choice+" 已有文件，未替换或删除任何已选内容。请先修改/删除冲突项后重新添加。");continue;}
+        }
         if(m_vm->busy())break;
+        if(conflict>=0)m_imageTable->removeRow(conflict);
         appendDownloadFile(role,path);
         saveDownloadFiles(); // Persist before the next modal prompt can trigger a settings refresh.
     }
@@ -732,6 +747,7 @@ void ChannelPage::addDownloadFiles(){
     }
 }
 void ChannelPage::removeDownloadFiles(){
+    if(m_vm->busy())return;
     auto rows=m_imageTable->selectionModel()->selectedRows();std::sort(rows.begin(),rows.end(),[](const QModelIndex &a,const QModelIndex &b){return a.row()>b.row();});
     for(const auto &row:rows)m_imageTable->removeRow(row.row());if(!rows.isEmpty())saveDownloadFiles();
 }

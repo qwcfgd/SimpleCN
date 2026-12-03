@@ -357,12 +357,15 @@ private slots:
     }
     void stepEnableControlsExecution(){
         auto p=profile("app",true);p.stepEnabled=ChannelPageInitialValues::initialStepEnabled("app");
-        p.stepEnabled["pre8502"]=false;
+        for(const auto *id:{"pre220101","pre31010203","pre8502","fingerprint","post14","post8501","identity"})p.stepEnabled[id]=false;
         WireBench bench(p);FlashJob job(bench.session,p,std::make_unique<SimulationKey>());
         QSignalSpy done(&job,&FlashJob::finished),progress(&job,&FlashJob::progress);QString error;
         QVERIFY(job.start(image(0xff00,16),{},error));QVERIFY(waitForTest([&]{return done.count()==1;},6000));
-        QVERIFY(!done[0][0].toBool());QVERIFY(done[0][1].toString().contains("未完全确认"));QVERIFY(progress.last()[0].toInt()<100);
-        QVERIFY(!bench.ecu.requests.contains(hex("8582")));
+        QVERIFY(done[0][0].toBool());QCOMPARE(done[0][1].toString(),QString("下载流程完成"));QCOMPARE(progress.last()[0].toInt(),100);
+        for(const auto &request:bench.ecu.requests){
+            QVERIFY(!request.startsWith(hex("22"))&&!request.startsWith(hex("2e"))&&!request.startsWith(hex("14"))&&!request.startsWith(hex("85")));
+            QVERIFY(!request.startsWith(hex("31010203")));
+        }
         QVERIFY(bench.ecu.requests.contains(hex("2883f1")));
     }
     void transportTimeoutIsNotIgnored(){

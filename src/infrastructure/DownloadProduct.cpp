@@ -107,13 +107,12 @@ bool DownloadProduct::load(DownloadProduct &product,QString &error)
     product={};error.clear();return true;
 }
 bool DownloadProduct::check(const boot::FirmwareImage &image,const QString &path,quint32 role,
-                            QByteArray &driverStage,DownloadIssues &issues,PackageIssue &issue,
-                            const boot::page::Probe *probe) const
+                            QByteArray &driverStage,DownloadIssues &issues,PackageIssue &issue) const
 {
     Q_UNUSED(driverStage);
     quint32 kind=0;QVector<boot::Segment> members;QString error;
     boot::page::Inspection details;
-    const bool parsed=boot::page::inspect(image,kind,members,error,&details,probe);
+    const bool parsed=boot::page::inspect(image,kind,members,error,&details);
     issues.inspect(details,path);issue=details.issue;
     if(!parsed||!kind)return false;
     if(kind!=role){issue=PackageIssue::TypeUnknown;issues.add(issue,path,kind);return false;}

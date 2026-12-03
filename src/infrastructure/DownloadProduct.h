@@ -26,7 +26,6 @@ struct DownloadProduct {
 
     static bool load(DownloadProduct &product, QString &error);
     bool check(const boot::FirmwareImage &image, const QString &path, quint32 role,
-               QByteArray &driverStage, DownloadIssues &issues,boot::PackageIssue &issue,
-               const boot::page::Probe *probe=nullptr) const;
+               QByteArray &driverStage, DownloadIssues &issues,boot::PackageIssue &issue) const;
 };
 }
