@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QMessageBox>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -48,8 +49,8 @@ private slots:
         auto s=host::ChannelSettings::defaults(communication::Bus::Can);s.simulation=true;host::ChannelViewModel vm(s);
         const auto original=vm.settings().toJson();QSignalSpy changed(&vm,&host::ChannelViewModel::settingsChanged);
         QTemporaryDir temp(QCoreApplication::applicationDirPath()+"/download-inspection-XXXXXX");QVERIFY(temp.isValid());
-        const QList<QPair<QByteArray,QString>> samples={{currentDriverFixture(),"driver"},{QByteArray("T008APP2").leftJustified(128,'A'),"app"},
-            {QByteArray("T010APP1").leftJustified(128,'A'),"app"},{marker_fixture::boot(),"boot"},{marker_fixture::calib(),"calib"},{QByteArray(4096,'?'),""}};
+        const QList<QPair<QByteArray,QString>> samples={{currentDriverFixture(),"driver"},{QByteArray("T008APP2").leftJustified(128,'A'),""},
+            {QByteArray("T010APP1").leftJustified(128,'A'),""},{marker_fixture::boot(),"boot"},{marker_fixture::calib(),"calib"},{QByteArray(4096,'?'),""}};
         int index=0;
         for(const auto &sample:samples){const auto path=temp.filePath(QString::number(index++)+".bin");QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(sample.first),qint64(sample.first.size()));file.close();
             QString role="stale",error="stale";QVERIFY2(vm.inspectDownloadFile(path,role,error),qPrintable(error));QCOMPARE(role,sample.second);QVERIFY(error.isEmpty());}
@@ -67,39 +68,25 @@ private slots:
             const bool inspected=vm.inspectDownloadFile(path,role,error);
             return inspected?role:QString("error: ")+error;
         };
-        s.calibAddress="00000000";QCOMPARE(inferred(),QString("app"));
+        s.calibAddress="00000000";QCOMPARE(inferred(),QString());
         s.calibAddress=s.applicationAddress;QCOMPARE(inferred(),QString());
         s.applicationAddress="00000234";s.calibAddress="00000000";QCOMPARE(inferred(),QString());
     }
     void packageIssuesGroupKnownValuesWithoutFalseFailures(){
-        host::DownloadProduct product{ROM_MARKER_HARDWARE_CODE};
-        host::DownloadIssues issues;
-        QByteArray driverStage;
-        PackageIssue issue;
+        host::DownloadProduct product;
+        host::DownloadIssues issues;QByteArray stage;PackageIssue issue;
         auto check=[&](QByteArray bytes,quint32 role){
             FirmwareImage image;image.binary=true;image.segments.append({0,bytes});
-            return product.check(image,"package.bin",role,driverStage,issues,issue);
+            return product.check(image,"package.bin",role,stage,issues,issue);
         };
-        auto driver=marker_fixture::driver();
-        driver.replace(0,8,"TST02000");
-        driver[16]=char(0xff);
-        QVERIFY(!check(driver,ROM_MARKER_DRIVER));
-        QCOMPARE(issue,PackageIssue::ProjectConflict);
-        auto calib=marker_fixture::calib();
-        calib.replace(int(ROM_MARKER_APP_OFFSET),8,"TST02000");
-        QVERIFY(!check(calib,ROM_MARKER_CAL));
-        QVERIFY(!check(calib,ROM_MARKER_CAL)); // Duplicate values and roles occur in bundles.
+        auto driver=marker_fixture::driver();driver.replace(0,8,"TST02000");
+        marker_fixture::putBe32(driver,60,crc32(driver.left(60)));
+        auto calib=marker_fixture::calib();calib.replace(ROM_MARKER_APP_OFFSET,8,"TST02000");
+        marker_fixture::putBe32(calib,ROM_MARKER_APP_OFFSET+60,crc32(calib.mid(ROM_MARKER_APP_OFFSET,60)));
+        QVERIFY(check(driver,ROM_MARKER_DRIVER));QVERIFY(check(calib,ROM_MARKER_CAL));
+        QVERIFY(check(calib,ROM_MARKER_CAL));QVERIFY(issues.text().isEmpty());
         QVERIFY(check(marker_fixture::app(),ROM_MARKER_APP));
-        auto boot=marker_fixture::boot();
-        boot[int(ROM_MARKER_APP_OFFSET)+16]=char(0xff);
-        QVERIFY(!check(boot,ROM_MARKER_BOOT));
-        QCOMPARE(issue,PackageIssue::HardwareUnknown);
-        QVERIFY(driverStage.isEmpty());
-        issues.add(PackageIssue::AddressUnknown,"driver.bin",ROM_MARKER_DRIVER);
-        issues.add(PackageIssue::AddressConflict,"app.bin",ROM_MARKER_APP);
-        QCOMPARE(issues.text(),QStringLiteral("地址冲突：App；无法识别地址：FlashDriver\n"
-            "项目号冲突：App(%1)-FlashDriver,Calib(TST02000)；无法识别硬件版本：FlashDriver,Boot")
-            .arg(QString::fromLatin1(ROM_MARKER_PROJECT_KEYWORD)));
+        QCOMPARE(issues.text(),QStringLiteral("包头信息不匹配：App-FlashDriver/Calib，是否继续？"));
         QVERIFY(issues.hasInformationIssue());
     }
     void warningWaitsForCurrentConfirmation_data(){
@@ -138,8 +125,7 @@ private slots:
         QCOMPARE(warning.count(),1);
         const auto token=warning.first()[0].toULongLong();
         const auto text=warning.first()[1].toString();
-        QCOMPARE(text,QStringLiteral("无法识别下载包类型：opaque.bin\n配置校验失败：Boot\n\n"
-                                    "App以单包解析；Boot以单包解析；信息不匹配，依然下载？"));
+        QCOMPARE(text,QStringLiteral("完整性校验失败：Boot-信息，是否继续？\n无法识别包，以单包下载？"));
         QVERIFY(wire->sent.isEmpty());
         worker.confirmDownloadPreflight(token+1,true);
         QVERIFY(wire->sent.isEmpty());
@@ -154,6 +140,26 @@ private slots:
             QCOMPARE(task.last()[0].value<host::TaskState>(),host::TaskState::Cancelled);
         }
         worker.cancelTask();
+    }
+    void existingDialogReturnsBothDecisions(){
+        auto settings=host::ChannelSettings::defaults(communication::Bus::Can);settings.simulation=true;
+        host::ChannelViewModel vm(settings);host::ChannelPage page(&vm);
+        auto model=vm.findChild<host::ChannelModel*>();QVERIFY(model);
+        QSignalSpy decisions(model,&host::ChannelModel::preflightDecisionRequested);
+        const QString message=QStringLiteral("完整性校验失败：App-信息/全文；Boot-全文，是否继续？");
+        for(bool accept:{false,true}){
+            bool inspected=false;
+            QTimer::singleShot(0,&page,[&]{
+                auto dialog=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if(!dialog)return;
+                inspected=dialog->text()==message && dialog->defaultButton()==dialog->button(QMessageBox::Cancel);
+                dialog->done(accept?QMessageBox::Ok:QMessageBox::Cancel);
+            });
+            vm.downloadPreflightConfirmation(42,message);
+            QVERIFY(inspected);QCOMPARE(decisions.last()[0].toULongLong(),quint64(42));
+            QCOMPARE(decisions.last()[1].toBool(),accept);
+        }
+        QCOMPARE(decisions.size(),2);
     }
     void fileListCommitDerivesPathsAndRejectsAtomically(){
         auto s=host::ChannelSettings::defaults(communication::Bus::Can);s.simulation=true;host::ChannelViewModel vm(s);QString error;
@@ -257,12 +263,14 @@ private slots:
         image.segments={{0x15000,QByteArray(8192,'A')}};
         QVERIFY(FirmwareImage::planSlots(image,0x15000,0,false,0x57000,a,b,error));QCOMPARE(a[0].data.size(),8192);
         image.segments[0].data=nativeApp(0,'A')+nativeApp(1,'B');
-        QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));QCOMPARE(a[0].data.size(),8192);QCOMPARE(b[0].data.size(),8192);QCOMPARE(b[0].data,nativeApp(1,'B'));
-        image.segments[0].data.chop(1);QVERIFY(!FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
-        image.binary=false;image.segments={{0x15000,QByteArray(4096,'A')},{0x16000,QByteArray(4096,'a')},{0x49000,QByteArray(4096,'B')}};
-        QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));QCOMPARE(a.size(),1);QCOMPARE(a[0].data.size(),8192);QCOMPARE(b[0].data.size(),4096);
-        image.segments[1].address=0x17000;QVERIFY(!FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
-        image.segments={{0x16000,QByteArray(4096,'A')}};QVERIFY(!FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
+        QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
+        QCOMPARE(a[0].data,image.segments[0].data);QVERIFY(b.isEmpty()); // No standard header: no guessed split.
+        image.segments[0].data.chop(1);QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
+        image.binary=false;image.segments={{0x15000,QByteArray(4096,'A')},{0x17000,QByteArray(4096,'a')},{0x49000,QByteArray(4096,'B')}};
+        QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));
+        QCOMPARE(a.size(),3);QVERIFY(b.isEmpty());QCOMPARE(a[1].address,quint32(0x17000));
+        image.segments={{0x16000,QByteArray(4096,'A')}};
+        QVERIFY(FirmwareImage::planSlots(image,0x15000,0x49000,true,0x33000,a,b,error));QCOMPARE(a[0].address,quint32(0x16000));
         image.segments={{0x15000,QByteArray(0x58000,'A')}};QVERIFY(FirmwareImage::planSlots(image,0x15000,0,false,0x57000,a,b,error));
     }
     void bAddressDoesNotImplyDualBin(){
@@ -274,7 +282,7 @@ private slots:
         image.segments={{0x5000,QByteArray(8192,'A')}};
         QVERIFY(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));QCOMPARE(a[0].data,image.segments[0].data);QVERIFY(b.isEmpty());
         image.segments={{0x5000,linked(0x5000,8192,'A')+linked(0x6d000,8192,'B')}};
-        QVERIFY(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));QCOMPARE(a[0].data.size(),8192);QCOMPARE(b[0].data.size(),8192);
+        QVERIFY(FirmwareImage::planSlots(image,0x5000,0x6d000,true,0xf000,a,b,error));QCOMPARE(a[0].data.size(),16384);QVERIFY(b.isEmpty());
     }
     void compilerNativeBinKeepsActualLength(){
         const auto path=qEnvironmentVariable("DOWNLOAD_CONTRACT_APP_BIN");
@@ -316,7 +324,7 @@ private slots:
         QList<QByteArray> loop;for(const auto &r:control)if(quint8(r[0])==0x34||quint8(r[0])==0x37||r.startsWith(QByteArray::fromHex("3101")))loop.append(r);
         const QList<QByteArray> expected={QByteArray::fromHex("3400442000140000000900"),QByteArray::fromHex("37"),QByteArray::fromHex("3101dd02200014000000090000000000"),
             QByteArray::fromHex("3101ff0044000050000000f000"),QByteArray::fromHex("340044000050000000f000"),QByteArray::fromHex("37"),QByteArray::fromHex("3101dd02000050000000f00000000000"),
-            QByteArray::fromHex("3101ff00440007e00000001000"),QByteArray::fromHex("3400440007e00000001000"),QByteArray::fromHex("37"),QByteArray::fromHex("3101dd020007e0000000100000000000"),
+            QByteArray::fromHex("3101ff00440007e00000001000"),QByteArray::fromHex("3400440007e00000002000"),QByteArray::fromHex("37"),QByteArray::fromHex("3101dd020007e0000000200000000000"),
             QByteArray::fromHex("3101ff00440001500000057000"),QByteArray::fromHex("3400440001500000003000"),QByteArray::fromHex("37"),QByteArray::fromHex("3101dd02000150000000300000000000"),QByteArray::fromHex("3101ff01")};
         QCOMPARE(loop,expected);QCOMPARE(wire.written[0x5000],marker_fixture::boot());QCOMPARE(wire.written[0x15000],marker_fixture::app());QCOMPARE(wire.written[0x7e000],page);
         for(const auto &r:wire.requests)QVERIFY(!r.startsWith(QByteArray::fromHex("3101ff02")));

@@ -288,12 +288,21 @@ bool ChannelViewModel::inspectDownloadFile(const QString &path,QString &suggeste
     quint32 kind=0;
     QVector<boot::Segment> members;
     boot::page::Inspection details;
-    const bool parsed=boot::page::inspect(image,kind,members,error,&details);
-    if(!parsed){
-        // Readable files remain selectable. The download preflight reports
-        // their issues together and asks before using the selected role.
-        kind=details.type;
-        error.clear();
+    if(image.binary){
+        boot::page::inspect(image,kind,members,error,&details);
+    }else{
+        const boot::page::Probe probes[]={
+            {m_settings.flashAddress.toUInt(nullptr,16),0,false},
+            {m_settings.bootAddress.toUInt(nullptr,16),m_settings.bootBAddress.toUInt(nullptr,16),!m_settings.bootBAddress.isEmpty()},
+            {m_settings.calibAddress.toUInt(nullptr,16),0,false},
+            {m_settings.applicationAddress.toUInt(nullptr,16),m_settings.applicationBAddress.toUInt(nullptr,16),!m_settings.applicationBAddress.isEmpty()}
+        };
+        for(const auto &probe:probes){
+            quint32 found=0;
+            boot::page::inspect(image,found,members,error,&details,&probe);
+            if(found && kind && found!=kind){kind=0;break;}
+            if(found)kind=found;
+        }
     }
     switch(kind){
     case ROM_MARKER_DRIVER:suggestedRole="driver";break;

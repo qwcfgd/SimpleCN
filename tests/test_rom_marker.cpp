@@ -59,7 +59,8 @@ private slots:
         QCOMPARE(marker.imageBytes,quint32(bytes));
         FirmwareImage bundle;bundle.binary=true;bundle.segments={{0x5000,first+second}};
         QVector<Segment> a,b;QVERIFY2(FirmwareImage::planSlots(bundle,0x5000,alternate,true,bytes,a,b,error),qPrintable(error));
-        QCOMPARE(a.first().data,first);QCOMPARE(b.first().data,second);
+        if(bytes==secondBytes){QCOMPARE(a.first().data,first);QCOMPARE(b.size(),1);QCOMPARE(b.first().data,second);}
+        else{QCOMPARE(a.first().data,first+second);QVERIFY(b.isEmpty());}
         auto corrupt=second;corrupt[secondBytes-1]=char(quint8(corrupt[secondBytes-1])^1);
         QVERIFY(!FirmwareImage::validateMarker({alternate,corrupt},ROM_MARKER_BOOT,marker,error));
         auto wrongLength=first;wrongLength[ROM_MARKER_APP_OFFSET+39]='1';
@@ -101,8 +102,8 @@ private slots:
     }
     void driverEntries(){FirmwareImage f;f.segments={{0x20001400,marker_fixture::driver()}};QString e;QVERIFY2(t008::validateCurrentDriver(f,false,e),qPrintable(e));marker_fixture::put32(f.segments[0].data,96,0x900);marker_fixture::seal(f.segments[0].data,ROM_MARKER_DRIVER);QVERIFY(!t008::validateCurrentDriver(f,false,e));}
     void reservedControlFieldsRejectLegacyVersionBytes(){FirmwareImage f;auto data=marker_fixture::driver();data[74]=char(0xff);data[76]=char(0xff);marker_fixture::seal(data,ROM_MARKER_DRIVER);f.segments={{0x20001400,data}};QString e;QVERIFY(!t008::validateCurrentDriver(f,false,e));}
-    void badMarkerNeverUsesLegacyIdentification(){FirmwareImage f;auto data=marker_fixture::app();data[4096]=char(quint8(data[4096])^1);f.segments={{0x15000,data}};QCOMPARE(FirmwareImage::identify(f),FirmwareImage::Kind::Unknown);}
-    void unrecognizedProjectIsNotIdentified(){FirmwareImage f;auto data=marker_fixture::app();data[ROM_MARKER_APP_OFFSET]='X';f.segments={{0x15000,data}};QVERIFY(!FirmwareImage::hasCurrentMarker(f));QCOMPARE(FirmwareImage::identify(f),FirmwareImage::Kind::Unknown);RomMarker m;QString e;QVERIFY(!FirmwareImage::validateMarker(f.segments[0],ROM_MARKER_APP,m,e));}
+    void badCrcKeepsStructuralIdentification(){FirmwareImage f;auto data=marker_fixture::app();data[4096]=char(quint8(data[4096])^1);f.segments={{0x15000,data}};QCOMPARE(FirmwareImage::identify(f),FirmwareImage::Kind::Application);}
+    void projectPairingDoesNotChangeEcuValidation(){FirmwareImage f;auto data=marker_fixture::app();data[ROM_MARKER_APP_OFFSET]='X';f.segments={{0x15000,data}};QVERIFY(FirmwareImage::hasCurrentMarker(f));QCOMPARE(FirmwareImage::identify(f),FirmwareImage::Kind::Application);RomMarker m;QString e;QVERIFY(!FirmwareImage::validateMarker(f.segments[0],ROM_MARKER_APP,m,e));}
     void dependencyActivation_data(){QTest::addColumn<bool>("corrupt");QTest::newRow("verified")<<false;QTest::newRow("flash-corruption")<<true;}
     void dependencyActivation(){QFETCH(bool,corrupt);FlashProfile p;p.target="s32k144-t008-t009-v2";p.flow="boot";p.stepEnabled["pre1003"]=true;p.bootEraseLength=0xf000;p.bootBBase=0x6d000;p.applicationEraseBase=0x15000;p.applicationEraseLength=0x57000;p.resetWaitMs=0;
         MarkerWire wire(p);wire.corruptFinalApp=corrupt;SessionOptions options;options.p2Ms=10;UdsSession session(wire,options);FlashJob job(session,p,std::make_unique<SimulationKey>());QSignalSpy done(&job,&FlashJob::finished);

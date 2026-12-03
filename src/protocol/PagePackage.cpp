@@ -70,7 +70,7 @@ QVector<Candidate> candidates(const QByteArray &data, int start)
     if(result.isEmpty()){
         for(int headerBytes:HeaderSizes){
             if(headerBytes>=data.size()-start)break;
-            if(headerBytes!=Page)add(start+headerBytes-MarkerBytes,headerBytes,false);
+            if(headerBytes!=Page)add(start+headerBytes-DriverPrefix,headerBytes,false);
         }
     }
     return result;
@@ -217,58 +217,112 @@ bool readMember(const Segment &segment, RomMarker &marker, QString &error)
 }
 
 bool inspect(const FirmwareImage &image, quint32 &kind, QVector<Segment> &members,
-             QString &error, Inspection *details)
+             QString &error, Inspection *details, const Probe *probe)
 {
-    kind=0;
-    members.clear();
-    error.clear();
-    if(details)*details={};
-    QVector<Segment> result;
-    QVector<RomMarker> markers;
-    for(const auto &seg:image.segments){
-        const int length=int(seg.data.size());
-        if(legacyAt(seg.data,0) || legacyAt(seg.data,Page-MarkerBytes) ||
-           legacyAt(seg.data,length-MarkerBytes) || legacyAt(seg.data,length/2-MarkerBytes))
-            return reject(error,"Retired package format");
-        const auto found=membersIn(seg.data);
-        if(found.isEmpty())return true;
-        for(const auto &candidate:found){
-            if(details)details->type=candidate.kind;
-            RomMarker marker{};
-            if(!validate(seg.data,candidate,marker,error,details))return false;
-            if(result.size()>=2 || (!result.isEmpty() &&
-               (markers.first().kind!=marker.kind || (marker.kind!=ROM_MARKER_APP && marker.kind!=ROM_MARKER_BOOT))))
-                return true;
-            const auto data=seg.data.mid(candidate.offset,candidate.length);
-            if(!result.isEmpty()){
-                if(marker.kind==ROM_MARKER_APP &&
-                   (appSlot(result.first().data)!=0 || appSlot(data)!=1)){
-                    if(details)details->issue=PackageIssue::AddressConflict;
-                    return reject(error,"T010 App A/B slot order is invalid");
-                }
-                if(marker.kind==ROM_MARKER_APP){
-                    const auto &first=result.first().data;
-                    // Bytes 30..45 are a display value, independent of the tag's hardware code.
-                    if(first.mid(12,18)!=data.mid(12,18) || first.mid(46,41)!=data.mid(46,41))
-                        return reject(error,"T010 App A/B descriptor identities differ");
-                }
-            }
-            const quint64 address=quint64(seg.address)+quint32(candidate.offset);
-            if(!image.binary && address>0xffffffffULL){
-                if(details)details->issue=PackageIssue::AddressUnknown;
-                return reject(error,"HEX address overflow");
-            }
-            result.append({image.binary?0u:quint32(address),data});
-            markers.append(marker);
+    kind=0; members.clear(); error.clear();
+    Inspection result;
+    if(details)*details=result;
+    if(image.segments.isEmpty())return true;
+    struct Header { quint32 start; int prefix; QByteArray raw; RomMarker tag; };
+    // HEX checks operate on decoded target bytes. Never fill holes or relocate them.
+    const auto bytesAt=[&](quint32 start,quint32 count){
+        for(const auto &s:image.segments){
+            if(start>=s.address && quint64(start)+count<=quint64(s.address)+s.data.size())
+                return s.data.mid(int(start-s.address),int(count));
         }
+        return QByteArray();
+    };
+    const auto at=[&](quint32 start){
+        QVector<Header> found;
+        for(const int prefix:HeaderSizes){
+            const quint64 address=quint64(start)+prefix-DriverPrefix;
+            if(address>0xffffffffULL)continue;
+            const auto raw=bytesAt(quint32(address),MarkerBytes);
+            const auto role=roleAt(raw,0);
+            if(!role || (role==ROM_MARKER_DRIVER && prefix!=DriverPrefix))continue;
+            // Role encoding locates a header independently of integrity results.
+            RomMarker tag{};
+            memcpy(tag.project,raw.constData(),8);
+            memcpy(tag.version,raw.constData()+16,8);
+            memcpy(tag.date,raw.constData()+24,8);
+            tag.kind=role; tag.bodyCrc=readBe(raw.mid(56,4));
+            bool valid=true;
+            for(int i=32;i<40;++i){
+                const int digit=RomMarker_Hex(quint8(raw[i]));
+                if(digit<0){valid=false;break;}
+                tag.imageBytes=(tag.imageBytes<<4)|quint32(digit);
+            }
+            if(!valid)tag.imageBytes=0;
+            found.append({start,prefix,raw,tag});
+        }
+        // A later member's header can coincide with a larger page probe. A
+        // length smaller than that page cannot describe a member at this origin.
+        // Keep a sole damaged-length header recognized for explicit diagnostics.
+        if(found.size()>1){
+            QVector<Header> possible;
+            for(const auto &h:found)if(h.tag.imageBytes>quint32(h.prefix))possible.append(h);
+            if(!possible.isEmpty())found=possible;
+        }
+        return found;
+    };
+    QVector<Header> heads;
+    if(image.binary)heads=at(image.segments.first().address);
+    else if(probe){
+        heads=at(probe->primary);
+        if(probe->hasAlternate && probe->alternate!=probe->primary)heads+=at(probe->alternate);
+    }else{
+        for(const auto &s:image.segments)heads+=at(s.address);
     }
-    if(result.isEmpty())return true;
-    kind=markers.first().kind;
-    if(details){
-        details->issue=PackageIssue::None;
-        details->markers=markers;
+    if(heads.isEmpty())return true;
+    // Multiple candidate layouts at one origin are ambiguous, never guessed.
+    for(int i=0;i<heads.size();++i)for(int j=0;j<i;++j)
+        if(heads[i].start==heads[j].start)return true;
+    const auto first=heads.first();
+    const bool pairRole=first.tag.kind==ROM_MARKER_APP || first.tag.kind==ROM_MARKER_BOOT;
+    const auto validRange=[&](const Header &h){
+        return h.tag.imageBytes>quint32(h.prefix) &&
+            bytesAt(h.start,h.tag.imageBytes).size()==h.tag.imageBytes;
+    };
+    if(image.binary && pairRole && validRange(first)){
+        const auto &data=image.segments.first().data;
+        const auto key=first.raw.left(56);
+        int position=data.indexOf(key,first.prefix-DriverPrefix+1);
+        QVector<Header> seconds;
+        while(position>=0){
+            const qint64 origin=qint64(position)-(first.prefix-DriverPrefix);
+            if(origin==first.tag.imageBytes && quint64(first.start)+origin<=0xffffffffULL){
+                const auto found=at(first.start+quint32(origin));
+                if(found.size()==1 && found.first().raw.left(56)==key && validRange(found.first()) &&
+                   quint64(origin)+found.first().tag.imageBytes==quint64(data.size()))seconds+=found;
+            }
+            position=data.indexOf(key,position+1);
+        }
+        if(seconds.size()==1)heads+=seconds;
     }
-    members=result;
+    quint64 total=0;
+    for(const auto &s:image.segments)total+=s.data.size();
+    result.paired=pairRole && heads.size()==2 && first.prefix==heads[1].prefix &&
+        first.raw.left(56)==heads[1].raw.left(56) && validRange(first) && validRange(heads[1]) &&
+        quint64(first.tag.imageBytes)+heads[1].tag.imageBytes==total &&
+        (quint64(first.start)+first.tag.imageBytes<=heads[1].start ||
+         quint64(heads[1].start)+heads[1].tag.imageBytes<=first.start);
+    if(!result.paired)heads={first};
+    kind=first.tag.kind; result.type=kind; result.issue=PackageIssue::None;
+    members=image.segments;
+    if(result.paired)members.clear();
+    for(const auto &h:heads){
+        result.markers.append(h.tag);
+        Integrity integrity;
+        integrity.type=h.tag.kind;
+        integrity.information=crc32(h.raw.left(60))==readBe(h.raw.mid(60,4))?CrcState::Match:CrcState::Mismatch;
+        // A declared subrange cannot certify an otherwise unsplit larger file.
+        if(validRange(h) && (result.paired || h.tag.imageBytes==total))
+            integrity.body=crc32(bytesAt(h.start+h.prefix,h.tag.imageBytes-h.prefix))==h.tag.bodyCrc?
+                CrcState::Match:CrcState::Mismatch;
+        result.integrity.append(integrity);
+        if(result.paired)members.append({h.start,bytesAt(h.start,h.tag.imageBytes)});
+    }
+    if(details)*details=result;
     return true;
 }
 }

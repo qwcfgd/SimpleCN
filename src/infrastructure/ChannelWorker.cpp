@@ -501,24 +501,15 @@ void ChannelWorker::beginDownload(){
             cannotSend=true;
             continue;
         }
-        const bool appOrBoot=kind==ROM_MARKER_APP||kind==ROM_MARKER_BOOT;
-        const bool recognized=product.check(image,path,kind,driverStage,issues,issue);
-        bool single=!recognized;
-        if(single&&!appOrBoot&&!DownloadIssues::isInformationIssue(issue)){
-            cannotSend=true;
-            continue;
-        }
+        const boot::page::Probe probe{base,bText.toUInt(nullptr,16),!bText.isEmpty()};
+        const bool recognized=product.check(image,path,kind,driverStage,issues,issue,&probe);
+        const bool single=!recognized;
         QVector<boot::Segment> primary,alternate;
         const auto plan=[&](bool singleMember){
             return boot::FirmwareImage::planSlots(image,base,bText.toUInt(nullptr,16),!bText.isEmpty(),
                 lengthText.toUInt(nullptr,16),primary,alternate,error,&issue,singleMember);
         };
-        bool planned=plan(single);
-        if(!planned&&!single&&appOrBoot){
-            issues.add(issue,path,kind);
-            single=true;
-            planned=plan(true);
-        }
+        const bool planned=plan(single);
         if(!planned){
             issues.add(issue,path,kind);
             cannotSend=true;
@@ -585,13 +576,8 @@ void ChannelWorker::beginDownload(){
         return;
     }
     if(!detail.isEmpty()&&m_confirmedImages.isEmpty()){
-        QStringList choice;
-        if(singlePackages.contains(ROM_MARKER_APP))choice.append(QStringLiteral("App以单包解析"));
-        if(singlePackages.contains(ROM_MARKER_BOOT))choice.append(QStringLiteral("Boot以单包解析"));
-        choice.append(issues.hasInformationIssue()?QStringLiteral("信息不匹配，依然下载？"):
-                      QStringLiteral("依然下载？"));
         m_pendingImages=imageKey;
-        emit downloadPreflightConfirmation(++m_preflightToken,detail+QStringLiteral("\n\n")+choice.join(QStringLiteral("；")));
+        emit downloadPreflightConfirmation(++m_preflightToken,detail);
         return;
     }
     beginPreparedDownload();

@@ -388,11 +388,12 @@ private slots:
         QTRY_COMPARE(t.requests.size(),2);QTest::qWait(1);emit t.responseStarted(hex("6300010203"));
         QTRY_VERIFY_WITH_TIMEOUT(done,200);QVERIFY(!ok);
     }
-    void mismatchedHexOriginStopsBeforeErase(){
+    void configuredEraseRangeRemainsAnEcuDecision(){
         ManualTransport wire;UdsSession session(wire,SessionOptions{100,100,1000,0});QString error;
         for(const auto range:QList<QPair<quint32,quint32>>{{0xff00,0},{0xfffffff0,0x20}}){
             FlashProfile p;p.applicationEraseBase=0x10000;p.applicationEraseBase=range.first;p.applicationEraseLength=range.second;
-            FlashJob job(session,p,std::make_unique<SimulationKey>());QVERIFY(!job.start(image(),{},error));QVERIFY(wire.requests.isEmpty());
+            FlashJob job(session,p,std::make_unique<SimulationKey>());QSignalSpy plan(&job,&FlashJob::transferPlanned);
+            QVERIFY(job.prepare(image(),{},{},{},{},error));QVERIFY(wire.requests.isEmpty());QVERIFY(!plan.isEmpty());
         }
     }
     void disabledEraseSendsNoErase(){

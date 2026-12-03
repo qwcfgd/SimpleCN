@@ -249,3 +249,8 @@ set_tests_properties(calib_revision PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offs
 # Optional offline regression with user-supplied App and Boot CDDs.
 add_executable(check_lin19200_channels EXCLUDE_FROM_ALL check_lin19200_channels.cpp)
 target_link_libraries(check_lin19200_channels PRIVATE bootloader_ui Qt${QT_VERSION_MAJOR}::Widgets)
+
+add_executable(test_package_contract test_package_contract.cpp)
+target_link_libraries(test_package_contract PRIVATE bootloader_ui Qt${QT_VERSION_MAJOR}::Test)
+host_deploy(test_package_contract)
+add_test(NAME package_contract COMMAND test_package_contract -o "${CMAKE_CURRENT_BINARY_DIR}/package-contract-results.txt,txt")

@@ -8,6 +8,8 @@
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QTabWidget>
+#include <QMessageBox>
+#include <QTimer>
 #include "views/MainWindow.h"
 using namespace host;
 class ReleaseSmoke : public QObject {
@@ -50,6 +52,17 @@ private slots:
     void relocatedProfilesAndThreeChannelDownload(){
         QTemporaryDir config;QVERIFY(config.isValid());
         MainWindow window(config.path()+"/channels.json");
+        // The legacy simulation fixture has no standard package header. Exercise
+        // the real existing confirmation dialog instead of bypassing preflight.
+        int confirmations=0;
+        QTimer confirm;
+        connect(&confirm,&QTimer::timeout,&window,[&]{
+            auto *dialog=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if(dialog && dialog->text()==QStringLiteral("无法识别包，以单包下载？")){
+                ++confirmations;dialog->done(QMessageBox::Ok);
+            }
+        });
+        confirm.start(10);
         window.resize(1348,684);window.setAttribute(Qt::WA_DontShowOnScreen);window.show();
         QCOMPARE(window.channels().size(),2);QCOMPARE(window.canChannel()->settings().softwareId,QString("CAN01"));
         QCOMPARE(window.linChannel()->settings().softwareId,QString("LIN01"));
@@ -68,6 +81,7 @@ private slots:
             QTRY_COMPARE_WITH_TIMEOUT(vm->taskState(),TaskState::Completed,15000);
             QCOMPARE(vm->progress(),100);QVERIFY(vm->frames()->rowCount()>0);
         }
+        QCOMPARE(confirmations,3);
         QJsonArray channels;QVector<ChannelSettings> settings;
         for(auto vm:window.channels()){
             channels.append(QJsonObject{{"channel",vm->settings().softwareId},{"progress",vm->progress()},

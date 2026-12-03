@@ -113,7 +113,7 @@ bool FlashJob::prepare(const FirmwareImage &app,const FirmwareImage &driverFile,
     if(m_running||m_session.busy()||!FlashProfile::fromJson(m_profile.toJson(),valid,error)||!m_key||(app.segments.isEmpty()&&bootBundle.segments.isEmpty()&&calibration.segments.isEmpty())){if(error.isEmpty())error="Job busy or missing image/key provider";return false;}
     FirmwareImage driver=driverFile;
     if(!continuousFile(driverFile.segments,driver.segments,error))return false;
-    bool recognizedPackage=!singlePackages.isEmpty();
+    bool recognizedPackage=false;
     const auto checkPackage=[&](const FirmwareImage &file,quint32 expected){
         if(file.segments.isEmpty()||singlePackages.contains(expected))return true;
         quint32 kind=0;

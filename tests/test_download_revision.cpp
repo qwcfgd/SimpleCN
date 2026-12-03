@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QMessageBox>
 #include "TestEventWait.h"
 #include "infrastructure/SettingsStore.h"
 #include <algorithm>
@@ -145,7 +146,16 @@ private slots:
         QFETCH(bool,lin);QFETCH(bool,connectFirst);
         auto settings=ChannelSettings::defaults(lin?communication::Bus::Lin:communication::Bus::Can);
         settings.simulation=true;settings.applicationLength="00001000";settings.downloadProfile["resetWaitMs"]=1;
+        settings.downloadProfile["target"]="generic"; // This readiness fixture is an opaque single image.
+        settings.linSlotMs=1;
         ChannelViewModel vm(settings);ChannelPage page(&vm);
+        int confirmations=0;QTimer confirm;
+        connect(&confirm,&QTimer::timeout,&page,[&]{
+            auto *dialog=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if(dialog&&dialog->text()==QStringLiteral("无法识别包，以单包下载？")){
+                ++confirmations;dialog->done(QMessageBox::Ok);
+            }
+        });confirm.start(10);
         auto button=page.findChild<QPushButton*>("startButton");
         auto hint=page.findChild<QLabel*>("downloadStartHint");QVERIFY(button);QVERIFY(hint);
         QTRY_VERIFY(vm.canConnect());QVERIFY(!button->isEnabled());QVERIFY(!hint->isHidden());
@@ -164,6 +174,7 @@ private slots:
         QSignalSpy requested(vm.findChild<ChannelModel*>(),&ChannelModel::previewRequested);
         button->click();QCOMPARE(requested.count(),1);QVERIFY(!button->isEnabled());
         QVERIFY(waitForTest([&]{return vm.taskState()==TaskState::Completed;},15000));
+        QCOMPARE(confirmations,1);
         QTRY_VERIFY(button->isEnabled());QVERIFY(hint->isHidden());
         auto model=vm.findChild<ChannelModel*>();
         model->taskChanged(TaskState::Running,0,"busy");QVERIFY(!button->isEnabled());QVERIFY(!hint->isHidden());
@@ -634,6 +645,11 @@ private slots:
         page->findChild<QPushButton*>("downloadSettings")->click();
         const auto path=temp.path()+"/test.bin";QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));file.write(QByteArray(4096,1));file.close();
         QVERIFY(vm->chooseImage(false,path));QVERIFY(vm->chooseImage(true,path));QTRY_VERIFY(vm->canConnect());vm->toggleConnection();QTRY_VERIFY(vm->connected()&&!vm->pending());
+        QTimer confirm;
+        connect(&confirm,&QTimer::timeout,&window,[]{
+            auto *dialog=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if(dialog&&dialog->text()==QStringLiteral("无法识别包，以单包下载？"))dialog->done(QMessageBox::Ok);
+        });confirm.start(10);
         vm->start();QVERIFY(waitForTest([&]{return vm->taskState()==TaskState::Completed;},15000));
         const auto sentLevel=[&](const char *prefix){
             for(const auto &frame:vm->frames()->history())if(frame.payload.startsWith(hex(prefix)))return true;

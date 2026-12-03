@@ -73,45 +73,27 @@ bool FirmwareImage::planSlots(const FirmwareImage &image,quint32 base,quint32 b,
     primary.clear();alternate.clear();error.clear();
     if(issue)*issue=PackageIssue::AddressUnknown;
     if(image.segments.isEmpty()){error="Target image is empty";return false;}
-    const auto sourceMismatch=[&](quint32 start,int bytes){
-        if(issue)*issue=PackageIssue::AddressConflict;
-        auto hex=[](quint32 value){return QString("0x%1").arg(value,8,16,QChar('0'));};
-        error=QString("HEX source start %1 (%2 bytes for 0x34) does not match configured start %3")
-            .arg(hex(start)).arg(bytes).arg(hex(base));
-        if(hasB)error+=" or "+hex(b);
-        error+=QString(" (configured length %1 bytes for 0x31 when erasing)").arg(length);
-        return false;
-    };
+    Q_UNUSED(length);
     quint32 kind=0;
     QVector<Segment> members;
-    if(!single&&!page::inspect(image,kind,members,error))return false;
-    if(members.isEmpty()){
-        auto member=image.segments.first();
-        if(image.segments.size()!=1 || member.data.isEmpty()){
-            error="Single file needs one continuous data range";
+    page::Inspection inspection;
+    const page::Probe probe{base,b,hasB};
+    if(!single&&!page::inspect(image,kind,members,error,&inspection,&probe))return false;
+    if(inspection.paired){
+        if(!hasB || base==b){
+            error="A/B file needs two distinct configured destinations";
             return false;
         }
-        if(!image.binary && member.address!=base && (!hasB || member.address!=b))
-            return sourceMismatch(member.address,member.data.size());
-        if(image.binary)member.address=base;
-        primary.append(member);
-        if(issue)*issue=PackageIssue::None;
-        return true;
-    }
-    if(members.size()>1 && (!hasB || base==b)){
-        if(issue&&hasB)*issue=PackageIssue::AddressConflict;
-        error="A/B file needs two distinct configured destinations";
-        return false;
-    }
-    for(int index=0;index<members.size();++index){
-        auto member=members.at(index);
-        const bool slotB=index==1 || (kind==ROM_MARKER_APP && page::appSlot(member.data)==1)
-            || (!image.binary && members.size()==1 && member.address==b);
-        const quint32 destination=hasB && slotB?b:base;
-        if(!image.binary && member.address!=destination)
-            return sourceMismatch(member.address,member.data.size());
-        member.address=destination;
-        (index==0?primary:alternate).append(member);
+        auto first=members[0],second=members[1];
+        if(image.binary){first.address=base;second.address=b;}
+        primary.append(first);alternate.append(second);
+    }else{
+        for(auto part:image.segments){
+            if(image.binary)part.address=base;
+            if(!primary.isEmpty() && quint64(primary.last().address)+primary.last().data.size()==part.address)
+                primary.last().data+=part.data;
+            else primary.append(part);
+        }
     }
     if(issue)*issue=PackageIssue::None;
     return true;
@@ -131,7 +113,7 @@ bool FirmwareImage::hasCurrentMarker(const FirmwareImage &image){
     QVector<Segment> members;
     QString error;
     page::Inspection details;
-    return page::inspect(image,kind,members,error)?kind!=0:details.unexpectedProject.isEmpty();
+    return page::inspect(image,kind,members,error,&details) && kind!=0;
 }
 bool FirmwareImage::validateMarkerSet(const QVector<QPair<Segment,quint32>> &parts,QString &error,bool){
     RomMarker reference{};
@@ -178,12 +160,13 @@ FirmwareImage::Kind FirmwareImage::identify(const FirmwareImage &image){
     quint32 kind=0;
     QVector<Segment> members;
     QString error;
-    if(!page::inspect(image,kind,members,error))return Kind::Unknown;
+    page::Inspection inspection;
+    if(!page::inspect(image,kind,members,error,&inspection))return Kind::Unknown;
     switch(kind){
     case ROM_MARKER_DRIVER:return Kind::Driver;
     case ROM_MARKER_APP:return Kind::Application;
     case ROM_MARKER_CAL:return Kind::Calibration;
-    case ROM_MARKER_BOOT:return members.size()==2?Kind::BootBundle:Kind::IncompleteBoot;
+    case ROM_MARKER_BOOT:return inspection.paired?Kind::BootBundle:Kind::IncompleteBoot;
     default:return Kind::Unknown;
     }
 }
@@ -192,9 +175,10 @@ bool FirmwareImage::loadBootBundle(const QString &path,FirmwareImage &out,QStrin
     if(!load(path,0,image,error))return false;
     quint32 kind=0;
     QVector<Segment> members;
-    if(!page::inspect(image,kind,members,error))return false;
-    if(kind!=ROM_MARKER_BOOT || members.size()!=2){
-        error="Boot bundle must contain two complete CRC32 members";
+    page::Inspection inspection;
+    if(!page::inspect(image,kind,members,error,&inspection))return false;
+    if(kind!=ROM_MARKER_BOOT || !inspection.paired){
+        error="Boot bundle must contain two structurally matching members";
         return false;
     }
     out=std::move(image);
